@@ -27,7 +27,7 @@ param(
     [string]$UpdateSource = ''                 # откуда брать обновления (по умолчанию из source.txt)
 )
 
-$AppVersion = '3.9'
+$AppVersion = '3.10'
 
 $ErrorActionPreference = 'Stop'
 if ($SelfTest) { $Mock = $true }
@@ -2914,7 +2914,7 @@ if ($SelfTest) {
         $release = Join-Path $script:DemoRepo 'main\release'
         New-Item -ItemType Directory $version, $release -Force | Out-Null
         foreach ($name in $ReleaseFiles) { Copy-Item (Join-Path $PSScriptRoot $name) (Join-Path $version $name) }
-        $text = [IO.File]::ReadAllText((Join-Path $version 'zaslon.ps1')) -replace "\`$AppVersion = '[^']+'", "`$AppVersion = '99.0'"
+        $text = [IO.File]::ReadAllText((Join-Path $version 'zaslon.ps1')) -replace "\`$AppVersion = '[^']+'", "`$AppVersion = '3.10'"
         [IO.File]::WriteAllText((Join-Path $version 'zaslon.ps1'), $text, (New-Object System.Text.UTF8Encoding $true))
         $rsa = New-Object System.Security.Cryptography.RSACryptoServiceProvider 2048
         $bytes = [Text.Encoding]::UTF8.GetBytes((New-ReleaseManifest $version '99.0'))
