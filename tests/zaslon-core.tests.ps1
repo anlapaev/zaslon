@@ -149,6 +149,10 @@ Assert-Equal 'release: missing core files refused' (Test-Throws { Read-ReleaseMa
 Remove-Item $stage -Recurse -Force
 
 # номер следующей версии и раздел списка изменений
+$program = "`$AppVersion = '3.10'`r`n    `$x = `"`$AppVersion = '99.0'`"`r`n"
+$bumped = Set-AppVersion $program '3.11'
+Assert-Equal 'version: program line changed' ($bumped -match "(?m)^\`$AppVersion = '3\.11'") $true
+Assert-Equal 'version: inner line untouched' ($bumped -match "'99\.0'") $true
 Assert-Equal 'next version 3.9' (Get-NextVersion '3.9') '3.10'
 Assert-Equal 'next version 3.10' (Get-NextVersion '3.10') '3.11'
 Assert-Equal 'next version 4' (Get-NextVersion '4') '5'

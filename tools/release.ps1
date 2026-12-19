@@ -29,7 +29,8 @@ function Invoke-Git {
 $programFile = Join-Path $root 'zaslon.ps1'
 $changelogFile = Join-Path $root 'CHANGELOG.md'
 $text = [IO.File]::ReadAllText($programFile)
-if ($text -notmatch "\`$AppVersion = '([\d.]+)'") { throw 'В zaslon.ps1 не найдена строка $AppVersion' }
+# Номер версии – только в строке, которая начинается с $AppVersion: такие же строки есть в автотесте.
+if ($text -notmatch "(?m)^\`$AppVersion = '([\d.]+)'") { throw 'В zaslon.ps1 не найдена строка $AppVersion' }
 $version = $Matches[1]
 
 Push-Location $root
@@ -47,7 +48,7 @@ try {
     if (Invoke-Git tag --list "v$version") {
         if (-not $subjects.Count -and -not $dirty) { Write-Host "Нечего выпускать: с версии $version изменений нет."; return }
         $version = Get-NextVersion $version
-        $text = $text -replace "\`$AppVersion = '[\d.]+'", "`$AppVersion = '$version'"
+        $text = Set-AppVersion $text $version
         [IO.File]::WriteAllText($programFile, $text, (New-Object System.Text.UTF8Encoding $true))
         Write-Host "Новая версия: $version"
     }

@@ -253,6 +253,12 @@ function Get-NextVersion([string]$Version) {
     $parts -join '.'
 }
 
+# Новый номер в строке $AppVersion программы. Только в строке, которая с нее начинается:
+# такие же строки встречаются внутри кода (автотест), их трогать нельзя.
+function Set-AppVersion([string]$Text, [string]$Version) {
+    $Text -replace "(?m)^\`$AppVersion = '[\d.]+'", "`$AppVersion = '$Version'"
+}
+
 # Раздел версии в начало списка изменений, сразу под заголовком файла.
 function Add-ChangelogSection([string]$Text, [string]$Version, [string]$Date, [string[]]$Items) {
     $section = "## $Version – $Date`r`n" + (($Items | ForEach-Object { "- $_" }) -join "`r`n") + "`r`n`r`n"
