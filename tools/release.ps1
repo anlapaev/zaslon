@@ -59,7 +59,8 @@ try {
     $null = Invoke-Git commit -m "Заслон $version"
     $null = Invoke-Git tag $tag
     if ($NoPush) { Write-Host "Готово без отправки: коммит и тег $tag есть только здесь."; return }
-    $null = Invoke-Git push origin main $tag
+    # Вход в GitHub – через gh (gh auth login), глобальные настройки git не меняются.
+    $null = Invoke-Git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin main $tag
     Write-Host "Версия $version выпущена. Программы пользователей увидят ее при ближайшей проверке (раз в 6 часов или по кнопке)."
 }
 finally { Pop-Location }
