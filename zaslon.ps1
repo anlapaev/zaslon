@@ -2186,9 +2186,12 @@ function Update-Flyout {
         $fly["Fly$name"].ToolTip = $ui["${name}Detail"].Text
         $fly["Fly${name}Ico"].Stroke = $ui["${name}Dot"].Stroke
     }
-    $fly.FlyPrimary.Visibility = $ui.HeroPrimary.Visibility
-    $fly.FlyPrimary.Content = $ui.HeroPrimary.Content
-    $fly.FlyPrimary.Tag = $ui.HeroPrimary.Tag
+    foreach ($name in 'Primary', 'Secondary') {
+        $fly["Fly$name"].Visibility = $ui["Hero$name"].Visibility
+        $fly["Fly$name"].Content = $ui["Hero$name"].Content
+        $fly["Fly$name"].Tag = $ui["Hero$name"].Tag
+    }
+    $fly.FlyActions.Visibility = $ui.HeroActions.Visibility
     foreach ($pair in @(@('FlyProtect', 'Protect'), @('FlyPause', 'Paused'), @('FlyOff', 'NoVpn'))) {
         $on = $run.Mode -eq $pair[1]
         $fly[$pair[0]].Background = if ($on) { $window.Resources['Card'] } else { [System.Windows.Media.Brushes]::Transparent }
@@ -2354,7 +2357,7 @@ function Update-UpdateInfo([switch]$Force) {
     $latest = (Get-ChildItem $source -File | Where-Object { $AppFiles -contains $_.Name } | Measure-Object LastWriteTime -Maximum).Maximum
     if (-not $Force -and $latest -and ((Get-Date) - $latest).TotalSeconds -lt 120) { $run.NextUpdateCheck = (Get-Date).AddSeconds(30); return }
     $text = Get-Content (Join-Path $source 'zaslon.ps1') -Raw -Encoding UTF8
-    $version = if ($text -match "\`$AppVersion = '([^']+)'") { $Matches[1] } else { '?' }
+    $version = if ($text -match "(?m)^\`$AppVersion = '([^']+)'") { $Matches[1] } else { '?' }
     $changelog = Join-Path $source 'CHANGELOG.md'
     $notes = @(if (Test-Path $changelog) { Get-ReleaseNotes (Get-Content $changelog -Raw -Encoding UTF8) $AppVersion })
     $newer = try { [version]$version -gt [version]$AppVersion } catch { $false }
@@ -2508,14 +2511,17 @@ $fly.FlyOpen.add_Click({ Invoke-Safe { $flyout.Hide(); Show-Window } })
 $fly.FlyProtect.add_Click({ Invoke-Safe { $flyout.Hide(); if ($run.Mode -ne 'Protect') { Show-Window; Request-Protect } } })
 $fly.FlyPause.add_Click({ Invoke-Safe { $flyout.Hide(); Show-Window; Request-Pause } })
 $fly.FlyOff.add_Click({ Invoke-Safe { $flyout.Hide(); if ($run.Mode -ne 'NoVpn') { Show-Window; Request-NoVpn } } })
-$fly.FlyPrimary.add_Click({
-        param($s) $spec = $s.Tag
-        Invoke-Safe {
-            $flyout.Hide()
-            if ($spec.Action -notin 'OpenAmnezia', 'OpenClaude', 'ReturnInternet', 'RecheckNow', 'ExtendPause') { Show-Window }
-            Invoke-HeroAction $spec.Action $spec.Code
-        }
-    })
+$flyAction = {
+    param($s) $spec = $s.Tag
+    Invoke-Safe {
+        $flyout.Hide()
+        # Быстрые действия – сразу; с вопросом (например, разрешить страну) – в главном окне.
+        if ($spec.Action -notin 'OpenAmnezia', 'OpenClaude', 'ReturnInternet', 'RecheckNow', 'ExtendPause') { Show-Window }
+        Invoke-HeroAction $spec.Action $spec.Code
+    }
+}
+$fly.FlyPrimary.add_Click($flyAction)
+$fly.FlySecondary.add_Click($flyAction)
 $ui.MoreToggle.add_Click({
         Invoke-Safe {
             $open = $ui.MoreSettings.Visibility -ne 'Visible'
@@ -2914,7 +2920,7 @@ if ($SelfTest) {
         $release = Join-Path $script:DemoRepo 'main\release'
         New-Item -ItemType Directory $version, $release -Force | Out-Null
         foreach ($name in $ReleaseFiles) { Copy-Item (Join-Path $PSScriptRoot $name) (Join-Path $version $name) }
-        $text = [IO.File]::ReadAllText((Join-Path $version 'zaslon.ps1')) -replace "\`$AppVersion = '[^']+'", "`$AppVersion = '3.10'"
+        $text = [IO.File]::ReadAllText((Join-Path $version 'zaslon.ps1')) -replace "(?m)^\`$AppVersion = '[^']+'", "`$AppVersion = '99.0'"
         [IO.File]::WriteAllText((Join-Path $version 'zaslon.ps1'), $text, (New-Object System.Text.UTF8Encoding $true))
         $rsa = New-Object System.Security.Cryptography.RSACryptoServiceProvider 2048
         $bytes = [Text.Encoding]::UTF8.GetBytes((New-ReleaseManifest $version '99.0'))
@@ -2990,7 +2996,8 @@ if ($SelfTest) {
             Do = { $demo.OtherCountry = 'KZ'; Invoke-UiClick $ui.HeroPrimary } }
         @{ Expect = 'Protected'; Check = { -not (Test-DemoCountryOn) }; Do = { $demo.Country = 'DE' } }
         # 6. поездка: чужая страна, разрешить ее одной кнопкой с подтверждением
-        @{ Expect = 'Foreign'; Check = { (Test-DemoCountryOn) -and "$($ui.HeroSecondary.Content)" -like 'Разрешить*' }; Shot = '04-foreign'; Do = { Invoke-UiClick $ui.HeroSecondary } }
+        @{ Expect = 'Foreign'; Check = { (Test-DemoCountryOn) -and "$($ui.HeroSecondary.Content)" -like 'Разрешить*' -and
+                $(Update-Flyout; "$($fly.FlySecondary.Content)" -like 'Разрешить*' -and $fly.FlySecondary.Visibility -eq 'Visible') }; Shot = '04-foreign'; Do = { Invoke-UiClick $ui.HeroSecondary } }
         @{ Expect = 'Foreign'; Check = { Test-Dialog 'Разрешить*' }; Shot = '05-dialog-allow'; Do = { Invoke-UiClick $run.DialogPrimary } }
         @{ Expect = 'Protected'; Check = { (@($Config.AllowedCountries) -join ',') -eq 'KZ,DE' -and -not (Test-DemoCountryOn) }
             Do = { $demo.Country = 'KZ'; Set-Tab 'Settings'; Invoke-UiClick $run.ChipButtons['country:DE'] } }

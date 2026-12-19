@@ -60,10 +60,12 @@
         </Border>
       </StackPanel>
 
-      <Grid Margin="16,12,10,14">
-        <Button x:Name="FlyPrimary" Style="{DynamicResource BtnPrimary}" HorizontalAlignment="Left"/>
-        <Button x:Name="FlyOpen" Style="{DynamicResource BtnLink}" Content="Открыть Заслон" HorizontalAlignment="Right"/>
-      </Grid>
+      <!-- те же действия, что на главной: например, «Разрешить: Германия» при чужой стране -->
+      <WrapPanel x:Name="FlyActions" Margin="16,12,16,0">
+        <Button x:Name="FlyPrimary" Style="{DynamicResource BtnPrimary}" Margin="0,0,8,6"/>
+        <Button x:Name="FlySecondary" Style="{DynamicResource Btn}" Margin="0,0,8,6"/>
+      </WrapPanel>
+      <Button x:Name="FlyOpen" Style="{DynamicResource BtnLink}" Content="Открыть Заслон" HorizontalAlignment="Right" Margin="0,2,10,10"/>
     </StackPanel>
   </Border>
 </Window>
