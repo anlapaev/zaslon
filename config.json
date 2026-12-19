@@ -1,0 +1,25 @@
+{
+  "ConfigVersion": 6,
+  "VpnAdapter": "AmneziaVPN",
+  "CheckCountry": true,
+  "AllowedCountries": ["KZ"],
+  "CloseAppsOnForeign": true,
+  "CloseAppsOnVpnDrop": true,
+  "CloseAppsDelaySeconds": 5,
+  "CloseApps": ["claude", "ChatGPT"],
+  "IntervalSeconds": 3,
+  "OtherSourcesSeconds": 60,
+  "PulseSeconds": 3,
+  "LeakTestSeconds": 10,
+  "PauseMinutes": 15,
+  "RepairFirewall": true,
+  "KeepLog": false,
+  "ExclusionsPolicy": "ask",
+  "UpdateRepo": "https://raw.githubusercontent.com/anlapaev/zaslon",
+  "CountrySources": [
+    { "Name": "Claude", "Url": "https://claude.ai/cdn-cgi/trace", "Format": "trace", "Primary": true },
+    { "Name": "Claude API", "Url": "https://api.anthropic.com/cdn-cgi/trace", "Format": "trace", "Primary": true },
+    { "Name": "country.is", "Url": "https://api.country.is/", "Format": "json", "Primary": false },
+    { "Name": "ipinfo.io", "Url": "https://ipinfo.io/country", "Format": "text", "Primary": false }
+  ]
+}

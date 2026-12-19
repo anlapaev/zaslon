@@ -1,0 +1,11 @@
+# Рабочие файлы установленной программы и автотеста
+incoming/
+backup/
+state.json
+servers.txt
+heartbeat.txt
+source.txt
+tunnel-conflict.txt
+update-result.json
+*.log
+promo/
