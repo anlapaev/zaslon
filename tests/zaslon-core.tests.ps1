@@ -148,6 +148,16 @@ $thin = [Text.Encoding]::UTF8.GetBytes('{"version":"99.2","ref":"v99.2","files":
 Assert-Equal 'release: missing core files refused' (Test-Throws { Read-ReleaseManifest $thin '3.9' }) $true
 Remove-Item $stage -Recurse -Force
 
+# номер следующей версии и раздел списка изменений
+Assert-Equal 'next version 3.9' (Get-NextVersion '3.9') '3.10'
+Assert-Equal 'next version 3.10' (Get-NextVersion '3.10') '3.11'
+Assert-Equal 'next version 4' (Get-NextVersion '4') '5'
+$log = "# Что нового`r`n`r`n## 3.9 – 19.12.2026`r`n- старое`r`n"
+$new = Add-ChangelogSection $log '3.10' '20.12.2026' @('первое', 'второе')
+Assert-Equal 'changelog: new section on top' ($new.IndexOf('## 3.10') -lt $new.IndexOf('## 3.9') -and $new.StartsWith('# Что нового')) $true
+Assert-Equal 'changelog: items listed' ($new -match "(?m)^- первое\r?$" -and $new -match "(?m)^- второе\r?$") $true
+Assert-Equal 'changelog: parsed by update window' (@(Get-ReleaseNotes $new '3.9')[0].Version) '3.10'
+
 # файл hosts в поездке: строки Заслона добавляются и снимаются, чужое не трогается
 $hosts = "# comment`r`n127.0.0.1 localhost`r`n"
 $on = Set-HostsBlock $hosts $true

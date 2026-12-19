@@ -246,6 +246,20 @@ function Read-ReleaseManifest([byte[]]$Data, [string]$InstalledVersion) {
     $manifest
 }
 
+# Следующая версия: последняя часть номера на единицу больше (3.9 -> 3.10).
+function Get-NextVersion([string]$Version) {
+    $parts = @($Version -split '\.' | ForEach-Object { [int]$_ })
+    $parts[-1]++
+    $parts -join '.'
+}
+
+# Раздел версии в начало списка изменений, сразу под заголовком файла.
+function Add-ChangelogSection([string]$Text, [string]$Version, [string]$Date, [string[]]$Items) {
+    $section = "## $Version – $Date`r`n" + (($Items | ForEach-Object { "- $_" }) -join "`r`n") + "`r`n`r`n"
+    $at = [regex]::Match($Text, '(?m)^## ')
+    if ($at.Success) { $Text.Insert($at.Index, $section) } else { $Text.TrimEnd() + "`r`n`r`n" + $section }
+}
+
 # Файлы, которые не совпали с описанием (пусто – все в порядке).
 function Get-ReleaseMismatch([string]$Folder, $Manifest) {
     @(foreach ($property in $Manifest.files.PSObject.Properties) {

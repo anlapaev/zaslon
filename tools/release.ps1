@@ -1,14 +1,17 @@
 ﻿# Выпуск новой версии Заслона для обновления по воздуху. Запускать из любой папки:
 #   powershell -ExecutionPolicy Bypass -File tools\release.ps1            проверки, подпись, коммит, тег, отправка
 #   powershell -ExecutionPolicy Bypass -File tools\release.ps1 -NoPush    все, кроме отправки на GitHub
+#   powershell -ExecutionPolicy Bypass -File tools\release.ps1 -Auto      для запуска по расписанию: только
+#                                                                        закоммиченные изменения, без вопросов
 #
-# Порядок: версия берется из $AppVersion в zaslon.ps1 и должна быть новее выпущенных
-# (тега v<версия> еще нет), в CHANGELOG.md есть ее раздел; проверки логики и автотест
+# Номер версии и список изменений ведутся сами: если текущая версия уже выпущена, а с тех пор
+# есть изменения, номер растет на единицу (3.9 -> 3.10), а в CHANGELOG.md добавляется раздел
+# из сообщений коммитов. Нет изменений – выпускать нечего. Дальше: проверки логики и автотест
 # проходят; описание release\manifest.json (версия, тег, SHA-256 файлов) подписывается
 # закрытым ключом из хранилища секретов, подпись сверяется с открытым ключом release-key.xml.
 # Программы пользователей берут описание с ветки main, а файлы – по тегу этой версии.
 
-param([switch]$NoPush, [switch]$SkipSelfTest)
+param([switch]$NoPush, [switch]$SkipSelfTest, [switch]$Auto)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -23,17 +26,37 @@ function Invoke-Git {
     $output
 }
 
-$text = Get-Content (Join-Path $root 'zaslon.ps1') -Raw -Encoding UTF8
+$programFile = Join-Path $root 'zaslon.ps1'
+$changelogFile = Join-Path $root 'CHANGELOG.md'
+$text = [IO.File]::ReadAllText($programFile)
 if ($text -notmatch "\`$AppVersion = '([\d.]+)'") { throw 'В zaslon.ps1 не найдена строка $AppVersion' }
 $version = $Matches[1]
-$tag = "v$version"
 
 Push-Location $root
 try {
     if ("$(Invoke-Git symbolic-ref --short HEAD)" -ne 'main') { throw 'Выпуск – только из ветки main: программы пользователей читают описание оттуда' }
     $null = Invoke-Git remote get-url origin
-    if (Invoke-Git tag --list $tag) { throw "Версия $version уже выпущена: поднимите `$AppVersion в zaslon.ps1 и добавьте раздел в CHANGELOG.md" }
-    if ((Get-Content CHANGELOG.md -Raw -Encoding UTF8) -notmatch "(?m)^## $([regex]::Escape($version)) ") { throw "В CHANGELOG.md нет раздела $version" }
+
+    # Что изменилось с прошлого выпуска: коммиты (кроме самих выпусков) и незакоммиченные правки.
+    $lastTag = @(Invoke-Git tag --list 'v*' | Sort-Object { [version]($_.TrimStart('v')) } | Select-Object -Last 1)[0]
+    $range = if ($lastTag) { "$lastTag..HEAD" } else { 'HEAD' }
+    $subjects = @(Invoke-Git log $range --format=%s | Where-Object { $_ -and $_ -notmatch '^Заслон [\d.]+$' })
+    $dirty = @(Invoke-Git status --porcelain).Count -gt 0
+    if ($Auto -and $dirty) { Write-Host 'Есть незакоммиченные правки: по расписанию выпускается только закоммиченное, выпуск пропущен.'; return }
+
+    if (Invoke-Git tag --list "v$version") {
+        if (-not $subjects.Count -and -not $dirty) { Write-Host "Нечего выпускать: с версии $version изменений нет."; return }
+        $version = Get-NextVersion $version
+        $text = $text -replace "\`$AppVersion = '[\d.]+'", "`$AppVersion = '$version'"
+        [IO.File]::WriteAllText($programFile, $text, (New-Object System.Text.UTF8Encoding $true))
+        Write-Host "Новая версия: $version"
+    }
+    $changelog = [IO.File]::ReadAllText($changelogFile)
+    if ($changelog -notmatch "(?m)^## $([regex]::Escape($version)) ") {
+        $items = if ($subjects.Count) { [array]::Reverse($subjects); $subjects } else { @('Исправления и улучшения.') }
+        [IO.File]::WriteAllText($changelogFile, (Add-ChangelogSection $changelog $version (Get-Date -Format 'dd.MM.yyyy') $items), (New-Object System.Text.UTF8Encoding $false))
+    }
+    $tag = "v$version"
     if ((Get-Content $ReleaseKeyFile -Raw) -notmatch '<Modulus>') { throw 'Нет ключа подписи: запустите tools\new-signing-key.ps1' }
 
     Write-Host 'Проверки логики...'
