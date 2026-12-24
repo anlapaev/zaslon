@@ -345,13 +345,14 @@ function Get-UncoveredAdapter([object[]]$Adapters, [string]$VpnName) {
 }
 
 function New-Facts {
-    @{ Paused = $false; Foreign = $false; VpnUp = $false; Online = $true; ServerCount = 0; LockOk = $false; Problems = @() }
+    @{ Paused = $false; Foreign = $false; CountryHold = $false; VpnUp = $false; Online = $true; ServerCount = 0; LockOk = $false; Problems = @() }
 }
 
 # Что показывает щит.
 function Get-ShieldState([hashtable]$Facts) {
     # Чужая страна важнее всего: страна проверяется и без VPN.
     if ($Facts.Foreign) { return 'Foreign' }
+    if ($Facts.CountryHold -and $Facts.Online -and ($Facts.Paused -or $Facts.VpnUp) -and !$Facts.Problems.Count) { return 'CountryHold' }
     if ($Facts.Paused) { return 'Paused' }
     if (@($Facts.Problems).Count -gt 0) { return 'Broken' }
     if ($Facts.ServerCount -eq 0) { return 'NeedVpn' }
@@ -361,13 +362,24 @@ function Get-ShieldState([hashtable]$Facts) {
     'Closed'
 }
 
-# Ok - туннель работает с правилами; Broken - работал до них и перестал; Unknown - не работал и до них.
-function Get-TunnelVerdict([bool]$Before, [bool[]]$After) {
-    if (-not $Before) { return 'Unknown' }
-    if ($After -contains $true) { return 'Ok' }
-    'Broken'
+# Срок действует с начала наблюдения или с последнего подтверждения страны.
+function Update-CountryGuard($Run, $Facts, $Config, [datetime]$Now) {
+    if (!$Config.CheckCountry -or !$Config.CloseAppsOnForeign -or $Run.Travel -or $Facts.Foreign) {
+        $Run.CountrySince = $null
+        $Facts.CountryHold = $false
+        return
+    }
+    if (!$Run.CountrySince) { $Run.CountrySince = $Now }
+    if ($Run.CountryOkAt -gt $Run.CountrySince) { $Run.CountrySince = $Run.CountryOkAt }
+    $Facts.CountryHold = ($Now - $Run.CountrySince).TotalSeconds -ge 30
 }
 
+function Update-GuardConfig($Settings) {
+    if ($Settings.ConfigVersion -ge 7) { return $false }
+    if (@($Settings.CloseApps) -notcontains 'codex') { $Settings.CloseApps = @($Settings.CloseApps) + 'codex' }
+    $Settings.ConfigVersion = 7
+    $true
+}
 # DNS-запрос адреса имени: если на него кто-то ответил мимо VPN, это утечка.
 function New-DnsQuery([string]$Name) {
     $bytes = New-Object System.Collections.Generic.List[byte]
@@ -385,23 +397,22 @@ function New-DnsQuery([string]$Name) {
 # соединение; Silent - ответа нет. Control - попытка в домашнюю сеть: ее Заслон
 # пропускает намеренно, а сама Amnezia (пока VPN подключен) закрывает.
 #   Leak    - мимо VPN что-то прошло;
-#   Proven  - домашняя сеть ответила, а интернет отбит: это работают правила Заслона
-#             (нужна хотя бы одна попытка в интернет, попытки к роутеру (Lan) не в счет);
-#   Masked  - закрыто вообще все: сейчас путь перекрывает и Amnezia, правила Заслона не видно;
+#   Proven  - все контрольные подключения успешны, все пробы TCP и UDP запрещены.
+#   Masked  - даже контрольные подключения запрещены. Источник блокировки неизвестен.
 #   Unknown - явных доказательств нет ни в ту, ни в другую сторону.
 function Get-LeakVerdict([object[]]$Probes) {
     $tests = @($Probes | Where-Object { -not $_.Control })
     $controls = @($Probes | Where-Object { $_.Control })
     $found = @($tests | Where-Object { $_.Outcome -eq 'Answered' } | ForEach-Object { $_.Kind } | Sort-Object -Unique)
-    $tcp = @($tests | Where-Object { $_.Type -eq 'Tcp' })
-    $denied = @($tcp | Where-Object { $_.Outcome -eq 'Denied' }).Count
-    $wan = @($tcp | Where-Object { -not $_.Lan })
-    $controlOpen = @($controls | Where-Object { $_.Outcome -eq 'Answered' }).Count -gt 0
-    $proof = if ($found.Count -gt 0) { 'Leak' }
-        elseif ($controlOpen -and $wan.Count -gt 0 -and $denied -eq $tcp.Count) { 'Proven' }
-        elseif ($controls.Count -gt 0 -and @($controls | Where-Object { $_.Outcome -eq 'Denied' }).Count -eq $controls.Count) { 'Masked' }
+    $wan = @($tests | Where-Object { -not $_.Lan })
+    $denied = @($tests | Where-Object { $_.Outcome -eq 'Denied' }).Count
+    $complete = $controls.Count -gt 0 -and $denied -eq $tests.Count -and
+        @($wan | Where-Object Type -eq 'Tcp').Count -gt 0 -and @($wan | Where-Object Type -eq 'Udp').Count -gt 0
+    $proof = if ($found.Count) { 'Leak' }
+        elseif ($complete -and !@($controls | Where-Object Outcome -ne 'Answered').Count) { 'Proven' }
+        elseif ($complete -and !@($controls | Where-Object Outcome -ne 'Denied').Count) { 'Masked' }
         else { 'Unknown' }
-    @{ Found = $found; Proof = $proof; Denied = $denied; Total = $tcp.Count }
+    @{ Found = $found; Proof = $proof; Denied = $denied; Total = $tests.Count }
 }
 
 # --- страна по нескольким независимым источникам ------------------------------------

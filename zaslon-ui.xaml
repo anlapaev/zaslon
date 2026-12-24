@@ -584,6 +584,7 @@
                 <StackPanel>
                   <CheckBox x:Name="SetCloseDrop" Style="{StaticResource Toggle}" Content="Закрывать, когда пропал VPN или связь"/>
                   <CheckBox x:Name="SetClose" Style="{StaticResource Toggle}" Margin="0,14,0,0" Content="Закрывать при чужой стране"/>
+                  <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap" Margin="0,6,0,0" Text="Если страна не подтверждена 30 секунд, Заслон тоже закроет эти программы. Повторный запуск разрешен после подтверждения страны."/>
                 </StackPanel>
               </Border>
             </StackPanel>

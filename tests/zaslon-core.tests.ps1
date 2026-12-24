@@ -103,7 +103,14 @@ Assert-Equal 'others foreign' (Get-SourceVerdict @((New-Src 'Claude' $true 'KZ')
 $st = @{ Fails = 0; Online = $true }; [void](Step-Online $st $false 2)
 Assert-Equal 'online after one miss' $st.Online $true
 function New-Probe($Type, $Outcome, [bool]$Control = $false) { @{ Type = $Type; Outcome = $Outcome; Control = $Control; Kind = 'x' } }
-Assert-Equal 'leak proven' (Get-LeakVerdict @((New-Probe Tcp Denied), (New-Probe Tcp Answered $true))).Proof 'Proven'
+$okControl = New-Probe Tcp Answered $true
+$tcpDenied = New-Probe Tcp Denied
+$udpDenied = New-Probe Udp Denied
+Assert-Equal 'both protocols denied' (Get-LeakVerdict @($tcpDenied,$udpDenied,$okControl)).Proof 'Proven'
+Assert-Equal 'no UDP proof' (Get-LeakVerdict @($tcpDenied,$okControl)).Proof 'Unknown'
+Assert-Equal 'UDP timeout' (Get-LeakVerdict @($tcpDenied,(New-Probe Udp Silent),$okControl)).Proof 'Unknown'
+Assert-Equal 'UDP answered' (Get-LeakVerdict @($tcpDenied,(New-Probe Udp Answered),$okControl)).Proof 'Leak'
+Assert-Equal 'all probes counted' (Get-LeakVerdict @($tcpDenied,$udpDenied,$okControl)).Total 2
 Assert-Equal 'silent control is no proof' (Get-LeakVerdict @((New-Probe Tcp Denied), (New-Probe Tcp Silent $true))).Proof 'Unknown'
 $router = New-Probe Tcp Denied; $router.Lan = $true
 Assert-Equal 'router alone is no proof' (Get-LeakVerdict @($router, (New-Probe Tcp Answered $true))).Proof 'Unknown'
@@ -187,7 +194,9 @@ $spec = @(Get-RuleSpec @('203.0.113.7') 'g' $false)
 $in = @($spec | Where-Object { $_.Direction -eq 1 })
 Assert-Equal 'inbound mirrors addresses' "$($in.Count)|$($in[0].RemoteAddresses -eq ($spec | Where-Object { $_.Name -eq 'Zaslon Lock addresses g' }).RemoteAddresses)" '1|True'
 Assert-Equal 'nat64 blocked' ((($spec | Where-Object { $_.Name -eq 'Zaslon Lock addresses g' }).RemoteAddresses -split ',') -contains '64:ff9b::/96') $true
-Assert-Equal 'leak masked' (Get-LeakVerdict @((New-Probe Tcp Denied), (New-Probe Tcp Denied $true))).Proof 'Masked'
+Assert-Equal 'leak masked' (Get-LeakVerdict @($tcpDenied,$udpDenied,(New-Probe Tcp Denied $true))).Proof 'Masked'
+Assert-Equal 'masked requires UDP result' (Get-LeakVerdict @($tcpDenied,(New-Probe Udp Silent),(New-Probe Tcp Denied $true))).Proof 'Unknown'
+Assert-Equal 'two controls must agree' (Get-LeakVerdict @($tcpDenied,$udpDenied,$okControl,(New-Probe Tcp Silent $true))).Proof 'Unknown'
 $notes = @(Get-ReleaseNotes (Get-Content (Join-Path $Folder 'CHANGELOG.md') -Raw -Encoding UTF8) '3.3')
 Assert-Equal 'changelog has 3.4' (@($notes | ForEach-Object Version) -contains '3.4') $true
 # режим поездки
@@ -199,4 +208,80 @@ Assert-Equal 'travel has resolved ip' (($tr.RemoteAddresses -split ',') -contain
 Assert-Equal 'claude ip in anthropic range' (Test-InNetwork '160.79.104.10' @('160.79.104.0/21')) $true
 $n35 = @(Get-ReleaseNotes (Get-Content (Join-Path $Folder 'CHANGELOG.md') -Raw -Encoding UTF8) '3.4')
 Assert-Equal 'changelog has 3.5' (@($n35 | ForEach-Object Version) -contains '3.5') $true
+# Миграция и защита при отсутствии подтверждения страны. Часы в тесте не идут.
+$cfg = [pscustomobject]@{ ConfigVersion = 6; CloseApps = @('ChatGPT','editor'); CheckCountry = $true; CloseAppsOnForeign = $true }
+Assert-Equal 'upgrade to v7' (Update-GuardConfig $cfg) $true
+Assert-Equal 'keep existing apps' ($cfg.CloseApps -join ',') 'ChatGPT,editor,codex'
+$cfg.CloseApps = @('editor')
+Assert-Equal 'migration once' (Update-GuardConfig $cfg) $false
+Assert-Equal 'keep user removal' ($cfg.CloseApps -join ',') 'editor'
+$cfg.ConfigVersion = 6
+$cfg.CloseApps = @('Codex')
+[void](Update-GuardConfig $cfg)
+Assert-Equal 'no duplicate' $cfg.CloseApps.Count 1
+$now = [datetime]'2026-12-24T10:00:00'
+$guard = @{ Travel = $false; CountryOkAt = [datetime]::MinValue }
+$facts = New-Case @{}
+foreach ($second in 0,29,30,60) {
+    Update-CountryGuard $guard $facts $cfg ($now.AddSeconds($second))
+    Assert-Equal "country deadline $second" $facts.CountryHold ($second -ge 30)
+}
+Assert-Equal 'hold visible' (Get-ShieldState $facts) 'CountryHold'
+$guard.CountryOkAt = $now.AddSeconds(61)
+Update-CountryGuard $guard $facts $cfg $guard.CountryOkAt
+Assert-Equal 'confirmed allowed' $facts.CountryHold $false
+Update-CountryGuard $guard $facts $cfg ($now.AddSeconds(91))
+Assert-Equal 'lost confirmation again' $facts.CountryHold $true
+$guard.Travel = $true
+Update-CountryGuard $guard $facts $cfg ($now.AddSeconds(92))
+Assert-Equal 'travel handled separately' $facts.CountryHold $false
+$guard.Travel = $false
+$cfg.CloseAppsOnForeign = $false
+Update-CountryGuard $guard $facts $cfg ($now.AddHours(1))
+Assert-Equal 'respect disabled switch' $facts.CountryHold $false
+
+# Проверяем действующие функции на макете брандмауэра, без запуска окна и служб.
+& {
+    $Mock = $true
+    $config = @{ VpnAdapter = 'AmneziaVPN'; ExclusionsPolicy = 'allow' }
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $Folder 'zaslon.ps1'),[ref]$null,[ref]$null)
+    $functions = 'Get-ZaslonFwRule','Get-OurRule','Add-Rule','Remove-RuleByName','Set-Lock','Update-Facts'
+    foreach ($def in $ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $functions -contains $n.Name},$true)) {
+        . ([scriptblock]::Create($def.Extent.Text))
+    }
+    function Get-Fw { throw 'Real firewall forbidden' }
+    function Remove-AllRules { throw 'Unprotected interval' }
+    function Get-FirewallProblem {}
+    function Get-ProxyProblem {}
+    function Update-Travel {}
+    function Update-Warnings {}
+    function Show-Note {}
+    function Set-Content { throw 'Unexpected write' }
+    function Start-Curl { throw 'Network forbidden' }
+    $demo = @{ Rules = @() }
+    $facts = New-Case @{}
+    $run = @{ Servers = @('203.0.113.7'); ActiveBypass = @('198.51.100.88'); Net = @(); Expected = @{}; LeakFound = @() }
+    Set-Lock
+    $run.LastLockAttempt = (Get-Date).AddSeconds(10) # даже если обычная повторная попытка отложена
+    Update-Facts $true
+    $ranges = ((Get-OurRule | Where-Object Name -like '*addresses*').RemoteAddresses -split ',')
+    Assert-Equal 'drop removes old permission immediately' (Test-Blocked '198.51.100.88' $ranges) $true
+    Assert-Equal 'drop retains lock' $facts.LockOk $true
+    Assert-Equal 'no stale exceptions' $run.ActiveBypass.Count 0
+    $run.ActiveBypass = @('198.51.100.88')
+    Set-Lock
+    $realAdd = ${function:Add-Rule}
+    function Add-Rule { throw 'simulated failure' }
+    Update-Facts $true
+    Assert-Equal 'update failure pending' $run.ForceRelock $true
+    Assert-Equal 'no false success' $facts.LockOk $false
+    Assert-Equal 'previous lock retained' $demo.Rules.Count 5
+    ${function:Add-Rule} = $realAdd
+    $run.LastLockAttempt = (Get-Date).AddSeconds(-6)
+    Update-Facts $false
+    Assert-Equal 'retry applied' $facts.LockOk $true
+    $ranges = ((Get-OurRule | Where-Object Name -like '*addresses*').RemoteAddresses -split ',')
+    Assert-Equal 'retry closes old permission' (Test-Blocked '198.51.100.88' $ranges) $true
+}
 "checks: $script:total, failed: $script:failed"
+if ($script:failed) { exit 1 }

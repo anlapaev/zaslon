@@ -27,7 +27,7 @@ param(
     [string]$UpdateSource = ''                 # откуда брать обновления (по умолчанию из source.txt)
 )
 
-$AppVersion = '3.11'
+$AppVersion = '3.12'
 
 $ErrorActionPreference = 'Stop'
 if ($SelfTest) { $Mock = $true }
@@ -82,10 +82,10 @@ if ($Config.ConfigVersion -lt 6) {
     $Config.ConfigVersion = 6
     $configMigrated = $true
 }
+if (Update-GuardConfig $Config) { $configMigrated = $true }
 $StateFile = Join-Path $PSScriptRoot 'state.json'
 $TaskName = 'Zaslon'
 $ServerFile = Join-Path $PSScriptRoot 'servers.txt'
-$ConflictFile = Join-Path $PSScriptRoot 'tunnel-conflict.txt'
 $LogFile = Join-Path $PSScriptRoot 'zaslon.log'
 $Curl = Join-Path $env:SystemRoot 'System32\curl.exe'
 $NeverClose = 'amnezia|openvpn|wireguard|tun2socks|xray'
@@ -93,10 +93,9 @@ $NeverClose = 'amnezia|openvpn|wireguard|tun2socks|xray'
 # Выдуманный компьютер для демо-режима.
 $demo = @{
     VpnUp = $true; Country = @($Config.AllowedCountries)[0]; FirewallOn = $true
-    Modem = $false; Leak = $false; TunnelBreaks = $false; WifiUp = $true; TunnelDead = $false; OtherCountry = 'KZ'
+    Modem = $false; Leak = $false; WifiUp = $true; TunnelDead = $false; OtherCountry = 'KZ'
     SplitRoutes = @(); Proxy = ''; AutoProxy = ''; ClaudeRunning = $true; TravelLeak = $false
     Servers = @('203.0.113.7'); Rules = @()
-    TunnelAnswers = New-Object System.Collections.Queue   # заданные ответы проверки туннеля, по одному на вызов
 }
 
 # --- сеть: быстрые проверки через .NET -------------------------------------
@@ -348,7 +347,7 @@ function Start-LaunchGuard {
 
 $run = @{
     Day = $null; LastTick = $null
-    Servers = @(); Expected = @{}; CountryRule = $null; TunnelConflict = $false
+    Servers = @(); Expected = @{}; CountryRule = $null; CountrySince = $null
     Net = @(); LastFp = ''; NextFull = Get-Date; NextServerScan = Get-Date; NextPolicy = Get-Date; Policy = @()
     LastLockAttempt = [datetime]::MinValue; ForceRelock = $false
     LeakJob = $null; LeakFound = @(); LeakDue = Get-Date; ManualLeak = $false
@@ -484,33 +483,12 @@ function Get-ProxyProblem {
     }
 }
 
-# Работает ли туннель: запрос через адрес туннеля.
-function Test-Tunnel {
-    if ($Mock -and $demo.TunnelAnswers.Count) { return $demo.TunnelAnswers.Dequeue() }
-    if ($Mock) { return -not ($demo.TunnelBreaks -and @($demo.Rules | Where-Object { $_.Grouping -eq $LockGroup }).Count -gt 0) }
-    $ip = @($run.Net | Where-Object { $_.Name -eq $Config.VpnAdapter } | ForEach-Object { $_.IPv4 }) | Select-Object -First 1
-    if (-not $ip) { return $false }
-    foreach ($target in Get-ProbeTargets 2) {
-        $client = $null
-        try {
-            $client = New-Object System.Net.Sockets.TcpClient (New-Object System.Net.IPEndPoint ([System.Net.IPAddress]::Parse($ip)), 0)
-            $task = $client.ConnectAsync([System.Net.IPAddress]::Parse($target), 443)
-            if ($task.Wait(4000) -and $task.Status -eq 'RanToCompletion') { return $true }
-        }
-        catch { }
-        finally { if ($client) { $client.Dispose() } }
-    }
-    $false
-}
-
-# Постоянный запрет выхода мимо VPN. Новые правила создаются раньше, чем удаляются
-# старые. Если правила вдруг мешают туннелю Amnezia, Заслон сразу снимает их.
-function Set-Lock([switch]$Retry) {
+# Живую связь проверяет Step-Pulse. При потере связи блокировка остается.
+function Set-Lock {
     $run.LastLockAttempt = Get-Date
     $tag = 'g' + (Get-Date).ToString('yyMMddHHmmssfff')
     $old = @(Get-OurRule)
     $specs = @(Get-RuleSpec $run.Servers $tag $facts.Foreign $run.ActiveBypass)
-    $tunnelBefore = -not $Retry -and $facts.VpnUp -and (Test-Tunnel)
 
     $added = @()
     $expected = @{}
@@ -538,27 +516,7 @@ function Set-Lock([switch]$Retry) {
     $run.CountryRule = ($specs | Where-Object { $_.Group -eq $CountryGroup }).Name
     if (-not $Mock) { Set-Content -Path $ServerFile -Value $run.Servers -Encoding ascii }
 
-    if ($tunnelBefore) {
-        $after = @(Test-Tunnel)
-        if (-not $after[0]) { $after += Test-Tunnel }
-        if ((Get-TunnelVerdict $tunnelBefore $after) -eq 'Broken') {
-            Remove-AllRules
-            # Без правил туннель тоже молчит: пропала сеть, а правила ни при чем – ставим их снова.
-            $without = @(Test-Tunnel)
-            if (-not $without[0]) { $without += Test-Tunnel }
-            if ($without -notcontains $true) {
-                Write-ZaslonLog 'Правила | туннель молчит и без правил: это сбой сети, правила возвращены'
-                Set-Lock -Retry
-                return
-            }
-            $run.Expected = @{}
-            $run.CountryRule = $null
-            $run.TunnelConflict = $true
-            if (-not $Mock) { Set-Content -Path $ConflictFile -Value (Get-Date) -Encoding ascii }
-            Show-Note 'Заслон снял свои правила' 'Они мешали туннелю Amnezia. Защиты от утечек сейчас нет.' 'Error'
-            return
-        }
-    }
+    $run.NextPulse = Get-Date
     $run.LeakDue = Get-Date
 }
 
@@ -643,26 +601,25 @@ function Update-Facts([bool]$NetChanged) {
         return
     }
 
-    if ($run.TunnelConflict) {
-        $facts.LockOk = $false
-        $problems += 'правила мешали туннелю Amnezia и сняты'
-    }
-    elseif ($facts.ServerCount -gt 0) {
+    if ($facts.ServerCount -gt 0) {
         $mismatch = Compare-RuleSet @(Get-OurRule) $run.Expected $facts.Foreign
+        # Изменение маршрутов применяем сразу. Задержка нужна только при повторных попытках.
         $calm = ((Get-Date) - $run.LastLockAttempt).TotalSeconds -ge $(if ($Mock) { 0 } else { 5 })
-        if (($mismatch -or $serversChanged -or $run.ForceRelock) -and $calm) {
-            $run.ForceRelock = $false
-            if ($mismatch -and $run.Expected.Count -gt 0) {
-                Show-Note 'Правила Заслона восстановлены' "Причина: $mismatch." 'Warning'
+        if ($serversChanged -or (($mismatch -or $run.ForceRelock) -and $calm)) {
+            $run.ForceRelock = $true
+            $repair = $mismatch -and $run.Expected.Count -gt 0
+            try {
+                Set-Lock
+                $mismatch = Compare-RuleSet @(Get-OurRule) $run.Expected $facts.Foreign
+                $run.ForceRelock = [bool]$mismatch
+                if ($repair -and !$mismatch) { Show-Note 'Правила Заслона восстановлены' 'Проверка прошла.' 'Warning' }
             }
-            try { Set-Lock }
             catch { $problems += "не удалось создать правила: $($_.Exception.Message)" }
-            $mismatch = if ($run.TunnelConflict) { 'конфликт' } else { Compare-RuleSet @(Get-OurRule) $run.Expected $facts.Foreign }
-            if ($run.TunnelConflict) { $problems += 'правила мешали туннелю Amnezia и сняты' }
         }
-        $facts.LockOk = -not $mismatch
+        $facts.LockOk = !$mismatch -and !$run.ForceRelock
         if ($facts.LockOk) { $run.RulesAt = Get-Date }
-        if ($mismatch -and -not $run.TunnelConflict) { $problems += "правила Заслона: $mismatch" }
+        elseif ($mismatch) { $problems += "правила Заслона: $mismatch" }
+        else { $problems += 'ожидается повторная установка правил' }
     }
 
     if ($run.LeakFound.Count -gt 0) { $problems += "утечка мимо VPN: $($run.LeakFound -join ', ')" }
@@ -866,10 +823,10 @@ function New-LeakProbe([string]$Type, [string]$Kind, [string]$Local, [string]$Re
 function Get-ProbeOutcome($Probe) {
     if (-not $Probe.Task) { return $Probe.Outcome }
     if ($Probe.Task.Status -eq 'RanToCompletion') { return 'Answered' }
-    if ($Probe.Type -eq 'Tcp' -and $Probe.Task.IsFaulted) {
+    if ($Probe.Task.IsFaulted) {
         switch ("$($Probe.Task.Exception.InnerException.SocketErrorCode)") {
             'AccessDenied' { return 'Denied' }
-            'ConnectionRefused' { return 'Answered' }   # пакет ушел, получатель ответил отказом
+            'ConnectionRefused' { return 'Answered' }
         }
     }
     'Silent'
@@ -889,7 +846,7 @@ function Complete-LeakTest([hashtable]$Verdict) {
         $run.LeakProof = $Verdict.Proof
         $text = switch ($Verdict.Proof) {
             'Proven' { "правила Заслона подтверждены: отбито $($Verdict.Denied) из $($Verdict.Total)" }
-            'Masked' { 'мимо VPN не выпускает и сама Amnezia' }
+            'Masked' { 'контрольное подключение заблокировано, источник блокировки неизвестен' }
             'Leak' { "утечка: $($found -join ', ')" }
             default { 'явных доказательств нет' }
         }
@@ -905,10 +862,10 @@ function Complete-LeakTest([hashtable]$Verdict) {
         elseif ($found.Count -eq 0) {
             $text = switch ($Verdict.Proof) {
                 'Proven' { "Брандмауэр отбил $($Verdict.Denied) из $($Verdict.Total) попыток, а домашняя сеть доступна: держат правила Заслона." }
-                'Masked' { 'Мимо VPN выйти нельзя. Сейчас путь закрывает и сама Amnezia; правила Заслона подтвердятся, когда VPN отключится.' }
-                default { 'Мимо VPN ничего не прошло.' }
+                'Masked' { 'Контрольное подключение заблокировано. Нельзя отделить действие Заслона от других ограничений.' }
+                default { "Подтверждено блокировок: $($Verdict.Denied) из $($Verdict.Total). Остальные результаты требуют проверки." }
             }
-            Show-Note 'Проверка пройдена' $text
+            Show-Note $(if ($Verdict.Proof -eq 'Proven') { 'Проверка пройдена' } else { 'Проверка не дала полного ответа' }) $text
         }
     }
 }
@@ -1236,13 +1193,6 @@ function Invoke-CountryCheck {
     $run.NextCountry = Get-Date
 }
 
-function Reset-TunnelConflict {
-    if (-not $Mock -and (Test-Path $ConflictFile)) { Remove-Item $ConflictFile -Force }
-    $run.TunnelConflict = $false
-    $demo.TunnelBreaks = $false
-    Resume-Protection
-}
-
 # --- что показывать ---------------------------------------------------------
 $palette = @{ Green = '#22C55E'; Red = '#EF4444'; Orange = '#F59E0B'; Gray = '#64748B'; Blue = '#3B82F6'; Indigo = '#6366F1' }
 $marks = @{
@@ -1268,7 +1218,7 @@ $countryNames = @{
 }
 # Понятные имена для программ, которые закрывает Заслон.
 $appNames = @{
-    claude = 'Claude и Claude Code'; chatgpt = 'ChatGPT и Codex'; chrome = 'Google Chrome'; msedge = 'Microsoft Edge'; firefox = 'Firefox'
+    claude = 'Claude и Claude Code'; chatgpt = 'ChatGPT'; codex = 'Codex'; chrome = 'Google Chrome'; msedge = 'Microsoft Edge'; firefox = 'Firefox'
     telegram = 'Telegram'; code = 'VS Code'; cursor = 'Cursor'; opera = 'Opera'; brave = 'Brave'; yandex = 'Яндекс Браузер'
 }
 # Эти процессы закрывать нельзя: без них не работает Windows или сам Заслон.
@@ -1354,6 +1304,11 @@ function Get-StatusView {
             $foreign = @(@($run.ForeignCodes) + @($codes) | Where-Object { $_ -and @($Config.AllowedCountries) -notcontains $_ } | Sort-Object -Unique)
             if ($foreign.Count -eq 1) { $view.Secondary = @{ Text = "Разрешить: $(Get-CountryName $foreign[0])"; Action = 'AskAllowCountry'; Code = $foreign[0] } }
         }
+        'CountryHold' {
+            $view += @{ Color = $palette.Orange; Mark = $marks.Bang; Title = 'Страна не подтверждена'
+                Text = 'Нет подтверждения 30 секунд. Заслон закрывает программы из списка, пока не получит ответ о разрешенной стране.'
+                Primary = @{ Text = 'Проверить снова'; Action = 'RecheckNow' } }
+        }
         'Broken' {
             $text = if ($problems.Count) { (($problems | ForEach-Object { $_.Substring(0, 1).ToUpper() + $_.Substring(1) }) -join '. ') + '.' } else { 'Правила Заслона не действуют.' }
             $hints = @(foreach ($problem in $problems) {
@@ -1365,7 +1320,7 @@ function Get-StatusView {
                 })
             if ($hints) { $text += ' ' + ($hints -join ' ') }
             $view += @{ Color = $palette.Orange; Mark = $marks.Bang; Title = 'Защита не работает'; Text = $text
-                Primary = if ($run.TunnelConflict) { @{ Text = 'Поставить правила снова'; Action = 'RetryRules' } } else { @{ Text = 'Проверить снова'; Action = 'RecheckNow' } }
+                Primary = @{ Text = 'Проверить снова'; Action = 'RecheckNow' }
                 Secondary = @{ Text = 'Открыть журнал'; Action = 'GoLog' } }
         }
         'NeedVpn' {
@@ -1421,6 +1376,7 @@ $trayLooks = @{
     Protected = @('#2FBF71', $marks.Check, 'Info'); Closed = @('#7D8796', $marks.Wait, 'Warning')
     Foreign = @('#EF4D49', $marks.Bang, 'Error'); Broken = @('#F2A23A', $marks.Bang, 'Error')
     NeedVpn = @('#F2A23A', $marks.Ask, 'Warning'); Paused = @('#7C80F2', $marks.Pause, 'Warning')
+    CountryHold = @('#F2A23A', $marks.Bang, 'Warning')
 }
 $icons = @{}
 foreach ($key in $trayLooks.Keys) { $icons[$key] = New-ShieldIcon $trayLooks[$key][0] $trayLooks[$key][1] }
@@ -1890,7 +1846,6 @@ function Invoke-HeroAction([string]$Action, $Data) {
         'AskNoVpn' { Request-NoVpn }
         'ReturnInternet' { Restore-Internet }
         'AskAllowCountry' { Request-AllowCountry $Data }
-        'RetryRules' { Reset-TunnelConflict }
         'RecheckNow' { $run.ForceRelock = $true; $run.NextFull = Get-Date; $run.LeakDue = Get-Date; $run.NextCountry = Get-Date }
         'GoLog' { Set-Tab 'Log' }
         'AskProtect' { Request-Protect }
@@ -2044,6 +1999,7 @@ function Update-MainPage {
         Set-Row 'Country' 'bad' "Чужая страна: $foreignNames" "разрешено: $allowed" "$who$claude · разрешено: $allowed"
     }
     elseif (-not $open) { Set-Row 'Country' 'muted' 'Страна: проверю, когда будет связь' 'пока интернет закрыт' }
+    elseif ($facts.CountryHold) { Set-Row 'Country' 'warn' 'Страна не подтверждена' 'запуск программ из списка ограничен' }
     elseif ($run.CountryAt -eq $never) { Set-Row 'Country' 'muted' 'Проверяю страну…' 'спрашиваю серверы Claude' }
     elseif ($codes.Count -eq 0) { Set-Row 'Country' 'warn' 'Страна: нет ответа' "серверы Claude не ответили · $(Format-Ago $run.CountryAt)" }
     else {
@@ -2069,9 +2025,9 @@ function Update-MainPage {
     else {
         $stats = $run.LeakStats
         switch ($run.LeakProof) {
-            'Proven' { Set-Row 'Leak' 'ok' 'Утечек нет' "$(Format-Ago $run.LeakAt) · отбито попыток: $($stats.Denied) из $($stats.Total)" "Брандмауэр отбил $($stats.Denied) из $($stats.Total) попыток выйти мимо VPN; проверка каждые $($Config.LeakTestSeconds) с" }
-            'Masked' { Set-Row 'Leak' 'ok' 'Утечек нет' "$(Format-Ago $run.LeakAt) · закрывает и сама Amnezia" "Мимо VPN сейчас не пускает и сама Amnezia, поэтому отличить ее защиту от защиты Заслона нельзя" }
-            default { Set-Row 'Leak' 'warn' 'Утечек не найдено' "$(Format-Ago $run.LeakAt) · явного подтверждения нет" }
+            'Proven' { Set-Row 'Leak' 'ok' 'Проверенные подключения запрещены' "$(Format-Ago $run.LeakAt) · TCP и UDP: $($stats.Denied) из $($stats.Total)" }
+            'Masked' { Set-Row 'Leak' 'warn' 'Проверка ограничена' 'контрольное подключение заблокировано' }
+            default { Set-Row 'Leak' 'warn' 'Недостаточно данных' "$(Format-Ago $run.LeakAt) · подтверждено блокировок: $($stats.Denied) из $($stats.Total)" }
         }
     }
     $ui.LeakCheck.IsEnabled = $facts.LockOk -and -not $facts.Paused -and -not $run.LeakJob
@@ -2079,7 +2035,6 @@ function Update-MainPage {
     # правила и брандмауэр
     $firewallIssue = @($facts.Problems | Where-Object { $_ -match 'брандмауэр|политик' })
     if ($run.Mode -ne 'Protect') { Set-Row 'Guard' 'muted' 'Правила Заслона сняты' 'интернет работает и без VPN' }
-    elseif ($run.TunnelConflict) { Set-Row 'Guard' 'bad' 'Правила сняты' 'они мешали туннелю Amnezia' }
     elseif ($firewallIssue) { Set-Row 'Guard' 'bad' 'Брандмауэр не в порядке' ($firewallIssue -join '; ') }
     elseif ($facts.LockOk -and @($facts.Problems).Count) { Set-Row 'Guard' 'bad' 'Правила на месте, но есть обход' ($facts.Problems -join '; ') }
     elseif ($facts.LockOk) {
@@ -2596,7 +2551,6 @@ if ($Mock) {
         @{ Text = 'Модем вкл/выкл'; Do = { $demo.Modem = -not $demo.Modem } }
         @{ Text = 'Утечка вкл/выкл'; Do = { $demo.Leak = -not $demo.Leak; $run.LeakDue = Get-Date } }
         @{ Text = 'Сменился VPN-сервер'; Do = { $demo.Servers = @("198.51.100.$(Get-Random -Minimum 10 -Maximum 250)") } }
-        @{ Text = 'Правила мешают туннелю'; Do = { $demo.TunnelBreaks = $true; $demo.Rules = @() } }
         @{ Text = 'Есть обновление'; Do = { $run.Update = Get-DemoUpdate } }
     )
     foreach ($choice in $choices) {
@@ -2728,7 +2682,6 @@ Start-LaunchGuard
 # --- запуск -----------------------------------------------------------------
 if (-not $Mock) {
     $run.Servers = @(Read-ServerFile)
-    $run.TunnelConflict = Test-Path $ConflictFile
     # Запрет по стране мог остаться после перезагрузки.
     if (@(Get-OurRule | Where-Object { ($_.Grouping -eq $CountryGroup -and $_.Enabled) -or $_.Grouping -eq 'Geo Guard' }).Count -gt 0) {
         $facts.Foreign = $true
@@ -2767,6 +2720,8 @@ function Invoke-Tick {
     $changed = $fingerprint -ne $run.LastFp
     if ($changed) {
         $run.LastFp = $fingerprint
+        Stop-CountryCheck
+        $run.CountryOkAt = [datetime]::MinValue
         $run.NextFull = $now
         $run.NextCountry = $now
         $run.LeakDue = $now.AddSeconds($(if ($Mock) { 0 } else { 2 }))
@@ -2776,10 +2731,6 @@ function Invoke-Tick {
         Update-Facts $changed
     }
     # Пока страна чужая, не даем выбранным программам запуститься снова.
-    if ($facts.Foreign -and $Config.CloseAppsOnForeign -and -not $Mock -and $now -ge $run.NextSweep) {
-        $run.NextSweep = $now.AddSeconds(3)
-        Close-Apps 'Чужая страна'
-    }
     # Живая связь: в «Защите» – через туннель, без защиты – напрямую.
     $hasLink = @(Get-PhysicalNic $run.Net).Count -gt 0
     if ($changed) { $run.NextPulse = $now }
@@ -2806,8 +2757,15 @@ function Invoke-Tick {
     $run.LastTick = $now
     $dropClose = $waiting -and $Config.CloseAppsOnVpnDrop -and
         ($now - $run.WaitingSince).TotalSeconds -ge $(if ($Mock) { 0 } else { $Config.CloseAppsDelaySeconds })
+    Step-CountryCheck
+    Update-CountryGuard $run $facts $Config (Get-Date)
+    $countryClose = ($facts.Foreign -and $Config.CloseAppsOnForeign) -or $facts.CountryHold
     $launchGuard.Names = @(if ($run.Travel) { Get-TravelApps } else { @($Config.CloseApps) })
-    $launchGuard.Block = [bool]($run.Travel -or $dropClose -or ($facts.Foreign -and $Config.CloseAppsOnForeign))
+    $launchGuard.Block = [bool]($run.Travel -or $dropClose -or $countryClose)
+    if ($countryClose -and $now -ge $run.NextSweep) {
+        $run.NextSweep = $now.AddSeconds(3)
+        Close-Apps $(if ($facts.Foreign) { 'Чужая страна' } else { 'Страна не подтверждена' })
+    }
     $stopped = @(while ($launchGuard.Killed.Count) { $launchGuard.Killed[0]; $launchGuard.Killed.RemoveAt(0) })
     if ($stopped.Count) {
         $run.Day.Launches += $stopped.Count
@@ -2839,7 +2797,6 @@ function Invoke-Tick {
     if ($now -ge $run.NextHeartbeat) { Write-Heartbeat }
     if ($facts.LockOk -and -not $facts.Paused -and -not $run.LeakJob -and $now -ge $run.LeakDue) { Start-LeakTest }
     Step-LeakTest
-    Step-CountryCheck
     Update-Tray
     Update-Ui
     $run.TickMs.Add($watch.Elapsed.TotalMilliseconds)
@@ -2987,9 +2944,7 @@ if ($SelfTest) {
         # 5. самовосстановление
         @{ Expect = 'Protected'; Check = { $run.LeakProof -eq 'Masked' }; Do = { $demo.Rules = @($demo.Rules | Select-Object -Skip 1) } }
         @{ Expect = 'Protected'; Check = { (Get-DemoLockCount) -eq 4 -and ($run.Notes -match 'восстановлены') }
-            Do = { foreach ($answer in $true, $false, $false, $false, $false) { $demo.TunnelAnswers.Enqueue($answer) }; $demo.Rules = @($demo.Rules | Select-Object -Skip 1) } }
-        # 5б. пока ставились правила, пропала сеть: туннель молчит и без правил – правила возвращаются
-        @{ Expect = 'Protected'; Check = { -not $run.TunnelConflict -and (Get-DemoLockCount) -eq 4 -and $demo.TunnelAnswers.Count -eq 0 }; Do = { $demo.FirewallOn = $false } }
+            Do = { $demo.FirewallOn = $false } }
         @{ Expect = 'Protected'; Check = { $demo.FirewallOn }; Do = { $demo.OtherCountry = 'RU' } }
         # 5а. Claude видит Казахстан, но независимые сервисы – другую страну: тоже чужая
         @{ Expect = 'Foreign'; Check = { (($run.ForeignBy -join ',') -match 'ipinfo') -and (Test-DemoCountryOn) }; Shot = '03b-foreign-sources'
@@ -3149,11 +3104,13 @@ if ($SelfTest) {
         # поездка выключена, а страна – Россия: интернет закрыт, как и положено
         @{ Expect = 'Foreign'; Check = { -not $run.Travel -and -not $demo.HostsBlocked -and @(Get-TravelRules).Count -eq 0 -and -not $run.SavedState.Travel -and $ui.TravelBadge.Visibility -eq 'Collapsed' }
             Do = { $demo.Country = 'KZ'; $demo.OtherCountry = 'KZ'; Invoke-UiClick $ui.HeroPrimary } }
-        @{ Expect = 'Protected'; Do = { $demo.TunnelBreaks = $true; $demo.Rules = @() } }
-        # 14. правила мешают туннелю: сняты, предложено поставить снова
-        @{ Expect = 'Broken'; Check = { $run.TunnelConflict -and $demo.Rules.Count -eq 0 -and "$($ui.HeroPrimary.Content)" -eq 'Поставить правила снова' }
-            Shot = '16-conflict'; Do = { Invoke-UiClick $ui.HeroPrimary } }
-        @{ Expect = 'Protected'; Check = { -not $run.TunnelConflict -and $demo.Rules.Count -eq 5 }; Do = { Stop-App } }
+        @{ Expect = 'Protected'; Do = { $demo.TunnelDead = $true; $run.ForceRelock = $true } }
+        @{ Expect = 'Closed'; Check = { $facts.LockOk -and (Get-DemoLockCount) -eq 4 }
+            Do = { $demo.TunnelDead = $false } }
+        @{ Expect = 'Protected'; Do = { $demo.Country = ''; $run.CountryOkAt = $run.CountrySince = (Get-Date).AddSeconds(-31) } }
+        @{ Expect = 'CountryHold'; Check = { $launchGuard.Block -and $launchGuard.Names -contains 'codex' -and $facts.LockOk }
+            Do = { $demo.Country = 'KZ' } }
+        @{ Expect = 'Protected'; Check = { !$launchGuard.Block -and $demo.Rules.Count -eq 5 }; Do = { Stop-App } }
     )
     $smoke = New-Object System.Windows.Threading.DispatcherTimer
     $smoke.Interval = [TimeSpan]::FromMilliseconds(2200)
