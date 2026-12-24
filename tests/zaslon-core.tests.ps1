@@ -95,6 +95,58 @@ $rules = @($specs | ForEach-Object { New-FakeRule $_ }); $expected = @{}; foreac
 Assert-Equal 'rules match' (Compare-RuleSet $rules $expected $false) ''
 $copy = @($rules | ForEach-Object { $_.PSObject.Copy() }); $copy[0].RemoteAddresses = '1.0.0.0-1.0.0.1'
 Assert-Equal 'rule changed' (Compare-RuleSet $copy $expected $false) 'правило изменено'
+Assert-Equal 'missing rule' (Compare-RuleSet $rules[1..($rules.Count-1)] $expected $false) 'правило удалено'
+Assert-Equal 'duplicate rule' (Compare-RuleSet ($rules + $rules[0]) $expected $false) 'правило удалено'
+$extra = $rules[0].PSObject.Copy(); $extra.Name = 'unexpected'
+Assert-Equal 'unexpected rule' (Compare-RuleSet ($rules + $extra) $expected $false) 'лишние правила'
+Assert-Equal 'country disabled while foreign' (Compare-RuleSet $rules $expected $true) 'правило выключено'
+
+# Снимок маршрутов Windows. Проверяем разбор без обращения к сети.
+& {
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $Folder 'zaslon.ps1'),[ref]$null,[ref]$null)
+    $functions = 'Initialize-RouteReader','Find-OutsideRoutes','Get-PhysicalNic'
+    foreach ($def in $ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $functions -contains $n.Name},$true)) {
+        . ([scriptblock]::Create($def.Extent.Text))
+    }
+    Initialize-RouteReader
+    function New-RouteRow($IP, $Mask, $Index, $Gateway = 1) {
+        [BitConverter]::ToUInt32(([ipaddress]$IP).GetAddressBytes(),0)
+        [BitConverter]::ToUInt32(([ipaddress]$Mask).GetAddressBytes(),0)
+        0; $Gateway; $Index; 0; 0; 0; 0; 0; 0; 0; 0; 0
+    }
+    function Read-TestRoutes([uint32[]]$Table) {
+        [Zaslon.IPv4Routes]::Select($Table, @(10,11), $NotServerSet.Starts, $NotServerSet.Ends)
+    }
+    $hostMask = '255.255.255.255'
+    $table = @(
+        9
+        New-RouteRow '203.0.113.77' $hostMask 10
+        New-RouteRow '203.0.113.77' $hostMask 11
+        New-RouteRow '195.208.186.0' '255.255.255.0' 11
+        New-RouteRow '10.255.255.255' $hostMask 10
+        New-RouteRow '100.64.0.0' $hostMask 10
+        New-RouteRow '11.0.0.0' '255.255.128.0' 10
+        New-RouteRow '0.0.0.0' '0.0.0.0' 10
+        New-RouteRow '203.0.113.88' $hostMask 20
+        New-RouteRow '203.0.113.99' $hostMask 10 0
+    )
+    Assert-Equal 'filtered routes' ((Read-TestRoutes $table) -join ',') '11.0.0.0/17,195.208.186.0/24,203.0.113.77'
+    Assert-Equal 'empty snapshot' @(Read-TestRoutes @(0)).Count 0
+    $rejected = $false
+    try { Read-TestRoutes @(1,0) } catch { $rejected = $true }
+    Assert-Equal 'reject truncated snapshot' $rejected $true
+    $rejected = $false
+    try { Read-TestRoutes (@(1) + @(New-RouteRow '11.0.0.0' '255.0.255.0' 10)) } catch { $rejected = $true }
+    Assert-Equal 'reject noncontiguous mask' $rejected $true
+    function Initialize-RouteReader { throw 'reader unavailable' }
+    function Get-NetRoute($InterfaceIndex, $AddressFamily) {
+        Assert-Equal 'fallback adapters' ($InterfaceIndex -join ',') '10'
+        [pscustomobject]@{ DestinationPrefix='203.0.113.77/32'; NextHop='192.168.1.1' }
+    }
+    $config = @{ VpnAdapter='AmneziaVPN' }
+    $net = @(@{ Up=$true; Name='Wi-Fi'; Index=10 }, @{ Up=$true; Name='AmneziaVPN'; Index=20 })
+    Assert-Equal 'fallback without native reader' (Find-OutsideRoutes $net) '203.0.113.77'
+}
 
 # страна, связь, утечки, описание версий
 function New-Src($Name, $Primary, $Country) { @{ Name = $Name; Primary = $Primary; Country = $Country } }
@@ -282,6 +334,16 @@ Assert-Equal 'respect disabled switch' $facts.CountryHold $false
     Assert-Equal 'retry applied' $facts.LockOk $true
     $ranges = ((Get-OurRule | Where-Object Name -like '*addresses*').RemoteAddresses -split ',')
     Assert-Equal 'retry closes old permission' (Test-Blocked '198.51.100.88' $ranges) $true
+    function Reset-Online {}
+    function Write-ZaslonLog {}
+    function Find-OutsideRoutes { @() }
+    $run.Net = @(@{ Name='AmneziaVPN'; Up=$true })
+    $run.ActiveBypass = @('198.51.100.88')
+    Set-Lock
+    Update-Facts $true
+    $ranges = ((Get-OurRule | Where-Object Name -like '*addresses*').RemoteAddresses -split ',')
+    Assert-Equal 'empty scan revokes permission while VPN stays up' (Test-Blocked '198.51.100.88' $ranges) $true
+    Assert-Equal 'empty scan keeps firewall healthy' $facts.LockOk $true
 }
 "checks: $script:total, failed: $script:failed"
 if ($script:failed) { exit 1 }

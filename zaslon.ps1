@@ -27,7 +27,7 @@ param(
     [string]$UpdateSource = ''                 # откуда брать обновления (по умолчанию из source.txt)
 )
 
-$AppVersion = '3.12'
+$AppVersion = '3.13'
 
 $ErrorActionPreference = 'Stop'
 if ($SelfTest) { $Mock = $true }
@@ -102,14 +102,17 @@ $demo = @{
 function Get-RealNetwork {
     $list = foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
         $props = $nic.GetIPProperties()
-        $v4 = @($props.UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' } |
-            ForEach-Object { $_.Address.IPAddressToString })
-        $v6 = @($props.UnicastAddresses | Where-Object {
-                $_.Address.AddressFamily -eq 'InterNetworkV6' -and ($_.Address.GetAddressBytes()[0] -band 0xE0) -eq 0x20
-            } | ForEach-Object { $_.Address.IPAddressToString })
-        $gateways = @($props.GatewayAddresses | Where-Object {
-                $_.Address.AddressFamily -eq 'InterNetwork' -and $_.Address.IPAddressToString -ne '0.0.0.0'
-            } | ForEach-Object { $_.Address.IPAddressToString })
+        $v4 = @(foreach ($entry in $props.UnicastAddresses) {
+            if ($entry.Address.AddressFamily -eq 'InterNetwork') { $entry.Address.ToString() }
+        })
+        $v6 = @(foreach ($entry in $props.UnicastAddresses) {
+            if ($entry.Address.AddressFamily -eq 'InterNetworkV6' -and ($entry.Address.GetAddressBytes()[0] -band 0xE0) -eq 0x20) {
+                $entry.Address.ToString()
+            }
+        })
+        $gateways = @(foreach ($entry in $props.GatewayAddresses) {
+            if ($entry.Address.AddressFamily -eq 'InterNetwork' -and $entry.Address.ToString() -ne '0.0.0.0') { $entry.Address.ToString() }
+        })
         $index = try { $props.GetIPv4Properties().Index } catch { -1 }
         [pscustomobject]@{
             Name = $nic.Name; Description = $nic.Description; Type = "$($nic.NetworkInterfaceType)"
@@ -136,11 +139,69 @@ function Get-DemoNetwork {
 function Get-Network { if ($Mock) { Get-DemoNetwork } else { Get-RealNetwork } }
 
 function Get-NetworkFingerprint([object[]]$Net) {
-    ($Net | ForEach-Object { "$($_.Name):$($_.Up):$($_.IPv4 -join ','):$($_.IPv6 -join ',')" }) -join ';'
+    @(foreach ($nic in $Net) { "$($nic.Name):$($nic.Up):$($nic.IPv4 -join ','):$($nic.IPv6 -join ',')" }) -join ';'
 }
 
 function Get-PhysicalNic([object[]]$Net) {
-    @($Net | Where-Object { $_.Up -and $_.Name -ne $Config.VpnAdapter -and $_.Type -ne 'Loopback' })
+    foreach ($nic in $Net) { if ($nic.Up -and $nic.Name -ne $Config.VpnAdapter -and $nic.Type -ne 'Loopback') { $nic } }
+}
+
+# Windows возвращает счетчик и строки MIB_IPFORWARDROW по 14 DWORD.
+# Читаем новый снимок на каждом опросе без создания объекта PowerShell на каждую строку.
+function Initialize-RouteReader {
+    if ('Zaslon.IPv4Routes' -as [type]) { return }
+    Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Net;
+using System.Runtime.InteropServices;
+
+namespace Zaslon {
+    public static class IPv4Routes {
+        const int Width = 14;
+
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport("iphlpapi.dll", ExactSpelling = true)]
+        static extern int GetIpForwardTable([Out] uint[] table, ref int bytes, bool sort);
+
+        public static string[] Read(int[] physical, ulong[] starts, ulong[] ends) {
+            int bytes = 4;
+            for (int attempt = 0; attempt < 4; attempt++) {
+                uint[] table = new uint[checked(bytes + 3) / 4];
+                int status = GetIpForwardTable(table, ref bytes, false);
+                if (status == 0) return Select(table, physical, starts, ends);
+                if (status != 122) throw new System.ComponentModel.Win32Exception(status);
+                // Таблица могла вырасти между запросом размера и чтением.
+            }
+            throw new InvalidOperationException();
+        }
+
+        public static string[] Select(uint[] table, int[] physical, ulong[] starts, ulong[] ends) {
+            if (table.Length == 0 || table[0] > (table.Length - 1) / Width)
+                throw new InvalidOperationException();
+            var routes = new SortedSet<string>(StringComparer.CurrentCultureIgnoreCase);
+            for (int row = 0; row < table[0]; row++) {
+                int i = 1 + row * Width;
+                uint mask = table[i+1];
+                if (table[i+3] == 0 || mask == 0 || Array.IndexOf(physical, (int)table[i+4]) < 0) continue;
+                uint address = unchecked((uint)IPAddress.NetworkToHostOrder((int)table[i]));
+                int j = 0;
+                while (j < ends.Length && ends[j] < address) j++;
+                if (j < starts.Length && starts[j] <= address) continue;
+                uint inverse = ~unchecked((uint)IPAddress.NetworkToHostOrder((int)mask));
+                if ((inverse & (inverse + 1)) != 0) throw new InvalidOperationException();
+                int bits = 32;
+                while (inverse != 0) { bits--; inverse >>= 1; }
+                string ip = new IPAddress((long)table[i]).ToString();
+                routes.Add(bits == 32 ? ip : ip + "/" + bits);
+            }
+            var result = new string[routes.Count];
+            routes.CopyTo(result);
+            return result;
+        }
+    }
+}
+'@
 }
 
 # Amnezia держит отдельный маршрут до своего сервера через обычную сетевую карту.
@@ -148,9 +209,17 @@ function Get-PhysicalNic([object[]]$Net) {
 # Отдельный адрес – «1.2.3.4», подсеть – «1.2.3.0/24».
 function Find-OutsideRoutes([object[]]$Net) {
     if ($Mock) { return @(@($demo.Servers) + @($demo.SplitRoutes) | Where-Object { $_ }) }
-    $physical = @(Get-PhysicalNic $Net | ForEach-Object { $_.Index } | Where-Object { $_ -ge 0 })
+    $physical = @(foreach ($nic in Get-PhysicalNic $Net) { if ($nic.Index -ge 0) { $nic.Index } })
     if (-not $physical.Count) { return @() }
-    # Читаем маршруты только Wi-Fi и кабеля: при тысячах исключений это в десятки раз быстрее.
+    if (-not $script:routeReaderUnavailable) {
+        try {
+            Initialize-RouteReader
+            return [Zaslon.IPv4Routes]::Read($physical, $NotServerSet.Starts, $NotServerSet.Ends)
+        } catch {
+            # При запрете компиляции используем штатную команду до перезапуска.
+            if (-not ('Zaslon.IPv4Routes' -as [type])) { $script:routeReaderUnavailable = $true }
+        }
+    }
     @(Get-NetRoute -AddressFamily IPv4 -InterfaceIndex $physical -ErrorAction SilentlyContinue |
         Where-Object { $_.NextHop -ne '0.0.0.0' -and $_.DestinationPrefix -ne '0.0.0.0/0' } |
         ForEach-Object {
@@ -200,7 +269,7 @@ $script:fwSnap = $null
 function Get-ZaslonFwRule {
     if ($script:inTick -and $null -ne $script:fwSnap) { return $script:fwSnap }
     $groups = @($LockGroup, $CountryGroup, $TravelGroup) + $OldGroups
-    $all = if ($Mock) { $demo.Rules } else { (Get-Fw).Rules }
+    if ($Mock) { $all = $demo.Rules } else { $all = (Get-Fw).Rules }
     $list = @(foreach ($rule in $all) { if ($groups -contains $rule.Grouping) { $rule } })
     if ($script:inTick) { $script:fwSnap = $list }
     $list
@@ -545,7 +614,7 @@ function Update-Facts([bool]$NetChanged) {
         $key = "$($routes -join ',')|$($run.Servers -join ',')|$($Config.ExclusionsPolicy)"
         if ($key -eq $run.RouteKey) { $routes = $null } else { $run.RouteKey = $key }
     }
-    if ($routes) {
+    if ($null -ne $routes) {
         $classes = Get-RouteClasses $routes $run.Servers ($Config.ExclusionsPolicy -eq 'allow')
         $current = @($routes | Where-Object { $run.Servers -contains $_ })
         if ($classes.NewServer) {

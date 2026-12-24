@@ -321,14 +321,20 @@ function Get-RuleFingerprint($Rule) {
 # $null, если правила такие же, какими их создали; иначе причина.
 function Compare-RuleSet([object[]]$Actual, [hashtable]$Expected, [bool]$Foreign) {
     if ($Expected.Count -eq 0) { return 'правил нет' }
-    foreach ($name in $Expected.Keys) {
-        $found = @($Actual | Where-Object { $_.Name -eq $name })
-        if ($found.Count -ne 1) { return 'правило удалено' }
-        if ((Get-RuleFingerprint $found[0]) -ne $Expected[$name]) { return 'правило изменено' }
-        $wanted = if ($found[0].Grouping -eq $CountryGroup) { $Foreign } else { $true }
-        if ([bool]$found[0].Enabled -ne $wanted) { return 'правило выключено' }
+    $byName = @{}
+    foreach ($rule in $Actual) {
+        $name = $rule.Name
+        if (-not $name -or -not $Expected.ContainsKey($name)) { return 'лишние правила' }
+        if ($byName.ContainsKey($name)) { return 'правило удалено' }
+        $byName[$name] = $rule
     }
-    if (@($Actual | Where-Object { -not $Expected.ContainsKey($_.Name) }).Count -gt 0) { return 'лишние правила' }
+    if ($byName.Count -ne $Expected.Count) { return 'правило удалено' }
+    foreach ($name in $Expected.Keys) {
+        $rule = $byName[$name]
+        if ((Get-RuleFingerprint $rule) -ne $Expected[$name]) { return 'правило изменено' }
+        $wanted = if ($rule.Grouping -eq $CountryGroup) { $Foreign } else { $true }
+        if ([bool]$rule.Enabled -ne $wanted) { return 'правило выключено' }
+    }
     $null
 }
 
