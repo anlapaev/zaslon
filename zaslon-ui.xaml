@@ -345,6 +345,7 @@
             <Button x:Name="TabMain" Style="{StaticResource Tab}" Content="Главная"/>
             <Button x:Name="TabLog" Style="{StaticResource Tab}" Content="Журнал"/>
             <Button x:Name="TabDns" Style="{StaticResource Tab}" Content="DNS" ToolTip="Защищенный DNS"/>
+            <Button x:Name="TabSite" Style="{StaticResource Tab}" Content="Сайт" ToolTip="Диагностика сайта"/>
             <Button x:Name="TabSettings" Style="{StaticResource Tab}" Content="Настройки"/>
           </StackPanel>
         </StackPanel>
@@ -585,9 +586,49 @@
               <TextBlock Grid.Row="2" Grid.Column="2" VerticalAlignment="Center" x:Name="DnsServer2" Style="{StaticResource Hint}" Text="Нет данных"/>
             </Grid>
           </Border>
+          <Border Style="{StaticResource Panel}" Padding="14,12" Margin="0,0,0,10">
+            <StackPanel>
+              <CheckBox x:Name="DnsAuto" Style="{StaticResource Toggle}" Content="Восстанавливать DNS автоматически"/>
+              <TextBlock x:Name="DnsAutoInfo" Style="{StaticResource Hint}" Margin="0,6,0,0" Text="После смены сети и каждые пять минут при работающей защите."/>
+            </StackPanel>
+          </Border>
           <TextBlock Text="Восстановление" Style="{StaticResource Header}"/>
           <TextBlock x:Name="DnsBackup" Style="{StaticResource Hint}" Margin="2,0,2,6"/>
           <Button x:Name="DnsUndo" Content="Вернуть прежние настройки" Style="{StaticResource BtnLink}" HorizontalAlignment="Left" Margin="-6,0,0,0"/>
+        </StackPanel>
+      </ScrollViewer>
+
+      <!-- Диагностика одного сайта -->
+      <ScrollViewer x:Name="PageSite" Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="18,6,12,18" Visibility="Collapsed">
+        <StackPanel Margin="0,0,6,0">
+          <TextBlock Text="Диагностика сайта" Foreground="{DynamicResource Text}" FontSize="19" FontWeight="SemiBold" Margin="2,12,0,5"/>
+          <TextBlock Style="{StaticResource Hint}" Text="Заслон проверяет главную страницу по HTTPS через VPN. Путь и параметры ссылки не отправляются." Margin="2,0,2,16"/>
+          <TextBlock Style="{StaticResource Header}" Text="Адрес сайта" Margin="2,0,0,8"/>
+          <Grid>
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <TextBox x:Name="SiteInput" MaxLength="2048" VerticalContentAlignment="Center" AutomationProperties.Name="Адрес сайта" ToolTip="Введите домен или ссылку"/>
+            <Button x:Name="SiteCheck" Grid.Column="1" Margin="8,0,0,0" Content="Проверить" Style="{StaticResource BtnPrimary}"/>
+          </Grid>
+          <TextBlock Style="{StaticResource Hint}" Margin="2,6,0,0" Text="Например, archive.org"/>
+          <TextBlock Text="Этапы проверки" Style="{StaticResource Header}"/>
+          <Border Style="{StaticResource Panel}" Padding="14,3">
+            <Grid>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <Grid.RowDefinitions><RowDefinition Height="40"/><RowDefinition Height="40"/><RowDefinition Height="40"/><RowDefinition Height="40"/><RowDefinition Height="40"/></Grid.RowDefinitions>
+              <TextBlock Grid.Row="0" Foreground="{DynamicResource Text}" VerticalAlignment="Center" Text="Подключение"/>
+              <TextBlock Grid.Row="0" Grid.Column="1" x:Name="SiteStep0" Style="{StaticResource Hint}" VerticalAlignment="Center" HorizontalAlignment="Right" Text="Нет данных"/>
+              <TextBlock Grid.Row="1" Foreground="{DynamicResource Text}" VerticalAlignment="Center" Text="Адрес IPv4"/>
+              <TextBlock Grid.Row="1" Grid.Column="1" x:Name="SiteStep1" Style="{StaticResource Hint}" VerticalAlignment="Center" HorizontalAlignment="Right" Text="Нет данных"/>
+              <TextBlock Grid.Row="2" Foreground="{DynamicResource Text}" VerticalAlignment="Center" Text="Маршрут"/>
+              <TextBlock Grid.Row="2" Grid.Column="1" x:Name="SiteStep2" Style="{StaticResource Hint}" VerticalAlignment="Center" HorizontalAlignment="Right" Text="Нет данных"/>
+              <TextBlock Grid.Row="3" Foreground="{DynamicResource Text}" VerticalAlignment="Center" Text="Соединение HTTPS"/>
+              <TextBlock Grid.Row="3" Grid.Column="1" x:Name="SiteStep3" Style="{StaticResource Hint}" VerticalAlignment="Center" HorizontalAlignment="Right" Text="Нет данных"/>
+              <TextBlock Grid.Row="4" Foreground="{DynamicResource Text}" VerticalAlignment="Center" Text="Ответ сайта"/>
+              <TextBlock Grid.Row="4" Grid.Column="1" x:Name="SiteStep4" Style="{StaticResource Hint}" VerticalAlignment="Center" HorizontalAlignment="Right" Text="Нет данных"/>
+            </Grid>
+          </Border>
+          <TextBlock x:Name="SiteTitle" Style="{StaticResource Header}" Text="Как работает проверка" AutomationProperties.LiveSetting="Polite"/>
+          <TextBlock x:Name="SiteInfo" Style="{StaticResource Hint}" Margin="2,0,2,0" Text="Заслон проверит первый адрес IPv4. Если маршрут идет мимо VPN, соединение с сайтом не откроется. Список исключений не изменится."/>
         </StackPanel>
       </ScrollViewer>
 

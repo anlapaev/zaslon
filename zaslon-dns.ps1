@@ -1,11 +1,13 @@
 ﻿# Защищенный DNS Windows 11. Отдельный сеанс PowerShell на время одной операции.
 param(
-    [ValidateSet('Inspect','Check','Apply','Undo')][string]$Action = 'Inspect',
+    [ValidateSet('Inspect','Check','Apply','Undo','Enable','Disable','Watch','Site')][string]$Action = 'Inspect',
+    [string]$Site,
     [string]$Adapter = 'AmneziaVPN',
     [string]$Restore
 )
 $ErrorActionPreference = 'Stop'
 $dnsFile = Join-Path $PSScriptRoot 'dns-restore.json'
+$watchFile = Join-Path $PSScriptRoot 'dns-watch.json'
 $providers = [ordered]@{
     '8.8.4.4' = 'https://dns.google/dns-query'
     '1.0.0.1' = 'https://cloudflare-dns.com/dns-query'
@@ -45,14 +47,15 @@ function Read-DnsBackup {
     $saved
 }
 
-function Save-DnsBackup($Saved, $Previous = $null) {
-    $temp = "$dnsFile.$([guid]::NewGuid()).tmp"
+function Save-DnsBackup($Saved, $Previous = $null, $Path = $dnsFile) {
+    $temp = "$Path.$([guid]::NewGuid()).tmp"
     try {
         [IO.File]::WriteAllText($temp, ($Saved | ConvertTo-Json -Depth 4), [Text.Encoding]::UTF8)
         if ($Previous) {
-            if (((Read-DnsBackup) | ConvertTo-Json -Compress) -cne ($Previous | ConvertTo-Json -Compress)) { throw 'Копия DNS изменилась.' }
-            [IO.File]::Replace($temp,$dnsFile,[NullString]::Value)
-        } else { [IO.File]::Move($temp,$dnsFile) }
+            $current = if ($Path -eq $watchFile) { Read-DnsWatch } else { Read-DnsBackup }
+            if (($current | ConvertTo-Json -Compress) -cne ($Previous | ConvertTo-Json -Compress)) { throw 'Параметры DNS изменились.' }
+            [IO.File]::Replace($temp,$Path,[NullString]::Value)
+        } else { [IO.File]::Move($temp,$Path) }
     } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
 }
 
@@ -193,14 +196,196 @@ function Install-DnsState($State) {
     }
 }
 
+# Автовосстановление разрешено только для правила, которое пользователь подтвердил.
+function Read-DnsWatch {
+    if (!(Test-Path -LiteralPath $watchFile)) { return }
+    $watch = Get-Content -LiteralPath $watchFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (!$watch.Id -or ($watch.Label -cne $legacyName -and $watch.Label -notmatch '^Zaslon DNS [0-9a-f]{32}$')) {
+        throw 'Повреждены параметры автовосстановления. Выключите его и включите заново.'
+    }
+    $watch
+}
+
+function Stop-DnsWatch {
+    if (Test-Path -LiteralPath $watchFile) { Remove-Item -LiteralPath $watchFile -ErrorAction Stop }
+}
+
+function Assert-WatchPolicy($State,$Watch) {
+    if (!$Watch -or ($Watch.Label -cne $legacyName -and
+            ($State.Saved.Label -cne $Watch.Label -or $State.Saved.Id -ne $Watch.Id)) -or
+            ($Watch.Label -ceq $legacyName -and $State.Saved) -or
+            (!$State.Free -and (!$State.Own -or $State.Local[0].Name -ne $Watch.Id -or
+                $State.Local[0].DisplayName -cne $Watch.Label -or $State.Effective.Count -ne 1 -or
+                !(Test-DnsList $State.Effective[0])))) {
+        throw 'Действует другое правило DNS или изменена копия. Заслон не будет менять параметры. Проверьте вкладку DNS.'
+    }
+}
+
+function Repair-DnsProfile($State) {
+    $watch = Read-DnsWatch
+    Assert-WatchPolicy $State $watch
+    if ($State.Active) { return $false }
+
+    $source = Assert-VpnDnsPath
+    $reachable = $false
+    foreach ($ip in $providers.Keys) {
+        if (Test-DnsEndpoint $ip $source) { $reachable = $true; break }
+    }
+    if (!$reachable) { throw 'Серверы DNS через HTTPS недоступны. Заслон повторит проверку позже.' }
+    $null = Assert-VpnDnsPath
+    foreach ($ip in $providers.Keys) {
+        $now = Get-DnsState
+        Assert-WatchPolicy $now $watch
+        $entry = $now.Entries | Where-Object IP -eq $ip
+        if (!(Test-DnsReady $entry)) {
+            if (!(Test-SameDnsEntry $entry ($State.Entries | Where-Object IP -eq $ip))) { throw 'Параметры DNS изменились во время проверки.' }
+            Set-DnsEntry $entry
+        }
+    }
+    $now = Get-DnsState
+    Assert-WatchPolicy $now $watch
+    if ($now.Free) {
+        $null = Assert-VpnDnsPath
+        $created = Add-DnsClientNrptRule -Namespace '.' -NameServers @($providers.Keys) -DisplayName $watch.Label -PassThru
+        if (!$created.Name) { throw 'Windows не вернула идентификатор правила DNS.' }
+        if ($now.Saved) {
+            $record = [pscustomobject]@{ Label=$watch.Label; Id=$created.Name; Before=$now.Saved.Before }
+            Save-DnsBackup $record $now.Saved
+        }
+        $updated = [pscustomobject]@{ Label=$watch.Label; Id=$created.Name }
+        Save-DnsBackup $updated $watch $watchFile
+        $watch = $updated
+    }
+    Clear-DnsClientCache
+    Start-Sleep -Seconds 2
+    $after = Get-DnsState
+    Assert-WatchPolicy $after $watch
+    if (!$after.Active) { throw 'Windows не подтвердила восстановление защищенного DNS.' }
+    $null = Assert-VpnDnsPath
+    Test-DnsSystem
+    $true
+}
+
+# Проверяем только главную страницу публичного домена. Путь, параметры и учетные данные не передаем.
+function Get-SiteDomain([string]$Text) {
+    $raw = $Text.Trim()
+    if ($raw -notmatch '^[a-z]+://') { $raw = 'https://' + $raw }
+    $uri = $null
+    if ($raw.Length -gt 2048 -or $raw -match '[\\\s]' -or
+        ![uri]::TryCreate($raw,[UriKind]::Absolute,[ref]$uri) -or $uri.Scheme -notin 'https','http' -or
+        !$uri.IsDefaultPort -or $uri.UserInfo -or $uri.HostNameType -ne 'Dns') { return }
+    $domain = $uri.IdnHost.ToLowerInvariant().TrimEnd('.')
+    if ($domain.Length -le 253 -and $domain -match '^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$' -and
+        $domain -notmatch '\.(local|localhost|internal|lan|home|arpa|onion|invalid|test|example)$') { $domain }
+}
+
+function Test-SiteAddress([string]$IP) {
+    $a = [ipaddress]$IP
+    if ($a.AddressFamily -ne 'InterNetwork') { return $false }
+    $x,$y,$z,$last = $a.GetAddressBytes()
+    !($x -in 0,10,127 -or $x -ge 224 -or ($x -eq 100 -and $y -ge 64 -and $y -le 127) -or
+      ($x -eq 169 -and $y -eq 254) -or ($x -eq 172 -and $y -ge 16 -and $y -le 31) -or
+      ($x -eq 192 -and ($y -eq 168 -or ($y -eq 0 -and $z -in 0,2) -or ($y -eq 88 -and $z -eq 99))) -or
+      ($x -eq 198 -and ($y -in 18,19 -or ($y -eq 51 -and $z -eq 100))) -or
+      ($x -eq 203 -and $y -eq 0 -and $z -eq 113))
+}
+
+function Request-SiteHeaders($Domain,$IP,$Source) {
+    $status = & "$env:windir\System32\curl.exe" -q -s -4 --noproxy '*' --interface $Source --resolve "$($Domain):443:$IP" --head --connect-timeout 5 --max-time 10 -o NUL -w '%{http_code} %{time_connect} %{time_appconnect}' "https://$Domain/"
+    $code = $LASTEXITCODE
+    $http,$tcp,$tls = "$status" -split ' '
+    @{ Code=$code; Http=[int]$http; Tcp=([double]$tcp -gt 0); Tls=([double]$tls -gt 0) }
+}
+
+function Invoke-SiteCheck([string]$Text) {
+    $r = @{ Title='Проверка остановлена'; Steps=@('Нет данных') * 5 }
+    $domain = Get-SiteDomain $Text
+    if (!$domain) { $r.Info='Введите публичное доменное имя, например intuit.ru, без логина и нестандартного порта.'; return $r }
+    $r.Domain = $domain
+    try {
+        $source = Assert-VpnDnsPath
+        $r.Steps[0] = $Adapter
+        if (!(Get-DnsState).Active) {
+            $r.Steps[1]='Нет профиля'
+            $r.Info='Сначала проверьте защищенный DNS на вкладке DNS. Запрос к сайту не отправлен.'
+            return $r
+        }
+        try { $ips = @(Resolve-DnsName -Name $domain -Type A -DnsOnly -NoHostsFile -QuickTimeout | Where-Object IPAddress | Select-Object -ExpandProperty IPAddress -Unique) }
+        catch { $ips = @() }
+        if (!$ips.Count) {
+            $r.Steps[1]='Нет адреса IPv4'
+            $r.Info='Windows не получила адрес IPv4. Проверьте написание домена и работу DNS. Сайт может поддерживать только IPv6.'
+            return $r
+        }
+        $ip = $ips[0]
+        if (!(Test-SiteAddress $ip)) { $r.Steps[1]='Служебный адрес'; $r.Info='Заслон проверяет только публичные сайты. Соединение не открыто.'; return $r }
+        $r.Steps[1]=$ip
+        $route = @(Find-NetRoute -RemoteIPAddress $ip | Where-Object DestinationPrefix)
+        if ($route.Count -ne 1 -or $route[0].InterfaceAlias -ne $Adapter) {
+            $r.Steps[2]=if ($route.Count -eq 1) { 'Вне VPN' } else { 'Нет маршрута' }
+            $r.Info='Проверьте исключения AmneziaVPN. Заслон не подключался к сайту напрямую.'
+            return $r
+        }
+        $r.Steps[2]='Через VPN'
+        $reply = Request-SiteHeaders $domain $ip $source
+        $r.Steps[3] = if ($reply.Tls) { 'Установлено' } elseif ($reply.Tcp) { 'Не установлено' } else { 'Нет соединения' }
+        if ($reply.Code -or !$reply.Http) {
+            $r.Info = switch ($reply.Code) {
+                60 { $r.Steps[3]='Ошибка сертификата'; 'Windows не подтвердила сертификат сайта. Проверьте дату и время. Не отключайте проверку сертификата.' }
+                35 { 'Не удалось согласовать защищенное соединение с сайтом.' }
+                28 {
+                    if ($reply.Tls) { 'HTTPS работает, но сайт не ответил вовремя.' }
+                    elseif ($reply.Tcp) { 'Сервер принял подключение, но согласование HTTPS не завершилось вовремя.' }
+                    else { 'Время подключения истекло. Попробуйте повторить проверку позже.' }
+                }
+                45 { 'Изменилось подключение VPN. Проверьте туннель и повторите попытку.' }
+                7 { 'Соединение с сайтом не установлено. По этой проверке нельзя отличить блокировку от недоступности сервера.' }
+                default { "Не удалось получить ответ сайта. Код ошибки curl $($reply.Code)." }
+            }
+            return $r
+        }
+        $r.Steps[4] = "HTTP $($reply.Http)"
+        $r.Title = 'Сайт ответил'
+        $r.Info = if ($reply.Http -ge 500) { 'Сервер сообщил об ошибке. Повторите проверку позже.' }
+            elseif ($reply.Http -eq 405) { 'Сайт не принимает запрос без загрузки страницы. В браузере он может открываться.' }
+            elseif ($reply.Http -ge 400) { 'Сервер отклонил запрос. DNS и соединение с сервером сработали.' }
+            elseif ($reply.Http -ge 300) { 'Сервер вернул перенаправление. Следующий адрес не проверялся.' }
+            else { 'Главная страница ответила по HTTPS. Содержимое страницы не загружалось.' }
+    } catch { $r.Info='Проверьте подключение AmneziaVPN и маршруты к серверам DNS. Проверка не завершена.' }
+    $r
+}
+
 function Invoke-DnsAction {
     $result = @{ Title='Проверка не пройдена'; Servers=@('Нет данных') * 3; CanApply=$false }
     try {
+        if ($Action -eq 'Site') { return Invoke-SiteCheck $Site }
+        if ($Action -eq 'Disable') { Stop-DnsWatch }
         $state = Get-DnsState
         $result.Restore = $state.Restore
         $result.CanApply = $state.Free -and !$state.Saved
+        if ($Action -eq 'Enable') {
+            if (!$state.Own -or !$state.Active -or !$state.Restore) { throw 'Сначала настройте и проверьте защищенный DNS.' }
+            $watch = [pscustomobject]@{ Label=$state.Local[0].DisplayName; Id=$state.Local[0].Name }
+            Assert-WatchPolicy $state $watch
+            $null = Assert-VpnDnsPath
+            if (!(Read-DnsWatch)) { Save-DnsBackup $watch $null $watchFile }
+            else { Assert-WatchPolicy $state (Read-DnsWatch) }
+            $result.Title='Автовосстановление включено'
+            $result.Info='Заслон проверит профиль при смене сети и каждые пять минут.'
+            return $result
+        }
+        if ($Action -eq 'Watch') {
+            $repaired = Repair-DnsProfile $state
+            $result.Title = if ($repaired) { 'DNS восстановлен' } else { 'DNS через HTTPS включен' }
+            $result.Info = if ($repaired) { 'Заслон восстановил профиль. Windows получила адреса контрольных сайтов.' } else { 'Правило Windows и настройки шифрования в порядке.' }
+            $result.Quiet = !$repaired
+            $result.Restore = (Get-DnsState).Restore
+            $result.CanApply = $false
+            return $result
+        }
         if ($Action -eq 'Undo') {
             if (!$Restore -or $Restore -ne $state.Restore) { throw 'Настройки изменились. Откройте вкладку DNS заново.' }
+            Stop-DnsWatch
             if ($Restore -eq 'Legacy') {
                 # Оба прежних скрипта проверяли эти параметры до изменения Windows.
                 $old = @(foreach ($ip in $providers.Keys) { [pscustomobject]@{ IP=$ip; Exists=$true; Auto=$false; Fallback=$false } })
@@ -210,7 +395,7 @@ function Invoke-DnsAction {
             Restore-DnsState $state.Saved
             return @{ Title='Параметры восстановлены'; Info='Windows снова использует прежние настройки DNS.'; CanApply=$true }
         }
-        if ($Action -eq 'Inspect') {
+        if ($Action -in 'Inspect','Disable') {
             if ($state.Active) {
                 $result.Title = 'DNS через HTTPS включен'
                 $result.Info = 'Windows запрещает открытый DNS для этих серверов. Нажмите «Проверить», чтобы проверить связь через VPN.'
@@ -248,6 +433,7 @@ function Invoke-DnsAction {
         $result.Title = 'DNS через HTTPS включен'
         $result.Info = "Все три сервера ответили через $Adapter. Windows определила адреса сайтов."
     } catch {
+        $result.Failed = $true
         $result.Info = $_.Exception.Message
         try {
             $state = Get-DnsState

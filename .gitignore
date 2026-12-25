@@ -4,6 +4,8 @@ backup/
 state.json
 dns-restore.json
 dns-restore.json.*.tmp
+dns-watch.json
+dns-watch.json.*.tmp
 servers.txt
 heartbeat.txt
 source.txt
