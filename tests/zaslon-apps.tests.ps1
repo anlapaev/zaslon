@@ -1,0 +1,102 @@
+﻿# Строгий режим. Ни одного изменения в брандмауэре и ни одного сетевого запроса.
+& {
+    . (Join-Path $Folder 'zaslon-apps.ps1')
+    $now=Get-Date
+    $settings=@{PulseSeconds=3; LeakTestSeconds=10; CheckCountry=$true; ExclusionsPolicy='allow'}
+    $run=@{Mode='Protect';Tunnel=@('100.77.1.255','fd12::100');CountryOkAt=$now;LinkVerified=$true
+        PulseAt=$now;LeakAt=$now;LeakFound=@();LeakProof='Proven'}
+    $facts=New-Facts
+    $facts.VpnUp=$facts.Online=$facts.LockOk=$true
+    Assert-Equal 'confirmed' (Get-AppHold $run $facts $settings $now) ''
+    foreach ($change in @(@{Paused=$true},@{Foreign=$true},@{CountryHold=$true},@{Problems=@('policy')},
+        @{VpnUp=$false},@{Online=$false},@{LockOk=$false})) {
+        $f=$facts.Clone()
+        foreach ($key in $change.Keys){$f[$key]=$change[$key]}
+        Assert-Equal "hold $key" ([bool](Get-AppHold $run $f $settings $now)) $true
+    }
+    foreach ($change in @(@{Mode='NoVpn'},@{Mode='Paused'},@{Travel=$true},@{Tunnel=@()},@{LinkVerified=$false},
+        @{PulseAt=$now.AddSeconds(-13)},@{CountryOkAt=$now.AddSeconds(-30)},@{LeakAt=$now.AddSeconds(-32)},
+        @{LeakFound=@('UDP')},@{LeakProof='Unknown'},@{LeakProof='Leak'})) {
+        $r=$run.Clone()
+        foreach ($key in $change.Keys){$r[$key]=$change[$key]}
+        Assert-Equal "hold $key" ([bool](Get-AppHold $r $facts $settings $now)) $true
+    }
+    Assert-Equal 'no tunnel' (Get-BlockedSources @()) '*'
+    Assert-Equal 'dual stack' (Get-BlockedSources $run.Tunnel) '0.0.0.0-100.77.1.254,100.77.2.0-255.255.255.255,::-fd12::ff,fd12::101-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'
+    Assert-Equal 'IPv4 only' (Get-BlockedSources @('10.0.1.0')) '0.0.0.0-10.0.0.255,10.0.1.1-255.255.255.255,::/1,8000::/1'
+    Assert-Equal 'IPv6 only' (Get-BlockedSources @('2001:db8::ffff')) '0.0.0.0/1,128.0.0.0/1,::-2001:db8::fffe,2001:db8::1:0-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'
+    foreach ($ip in '0.0.0.0','::','::1','127.0.0.1','ff02::2','fe80::1','bad') {
+        Assert-Equal "invalid $ip" (Test-Throws { Get-BlockedSources @($ip) }) $true
+    }
+    $id='C:\Apps\Demo.exe'
+    $source=Get-BlockedSources $run.Tunnel
+    $rule=New-AppRule $id $source 2
+    Assert-Equal 'outbound all protocols' (Test-AppRule $rule $id 2 $source) $true
+    Assert-Equal 'inbound' (Test-AppRule (New-AppRule $id $source 1) $id 1 $source) $true
+    Assert-Equal 'wrong app' (Test-AppRule $rule 'C:\Other.exe' 2 $source) $false
+    Assert-Equal 'bypass never included' ($source -match '195\.208\.186') $false
+    foreach ($change in @(@{Action=1},@{Enabled=$false},@{Direction=1},@{LocalAddresses='*'},@{InterfaceTypes='Lan'},
+        @{Protocol=6},@{Profiles=1},@{RemoteAddresses='192.0.2.1'})) {
+        $test=New-AppRule $id $source 2
+        foreach($key in $change.Keys){$test.$key=$change[$key]}
+        Assert-Equal "changed $key" (Test-AppRule $test $id 2 $source) $false
+    }
+    foreach($bad in '', '*', 'x.exe', 'C:\apps\*.exe','\\host\demo.exe') {
+        Assert-Equal "reject $bad" (Test-Throws { New-AppRule $bad '*' 2 }) $true
+    }
+    function Get-InstalledAppTargets { 'C:\Apps\Demo.exe';'C:\Apps\Helper.exe' }
+    $s=New-AppState
+    $children=@(@{Name='Demo';Path=$id},@{Child=$true;Path='C:\Apps\Helper.exe'},@{Child=$true;Path='C:\Windows\pwsh.exe'})
+    Update-AppTargets $s @('Demo','absent') $children $now
+    Assert-Equal 'children seen' $s.Children 2
+    Assert-Equal 'shared tools separately' $s.Shared 1
+    Assert-Equal 'missing' ($s.Missing -join ',') 'absent'
+    Assert-Equal 'helper targeted' ($s.Targets -contains 'C:\Apps\Helper.exe') $true
+    Assert-Equal 'shared tool unaffected' ($s.Targets -contains 'C:\Windows\pwsh.exe') $false
+    Initialize-AppReader
+    $me=[Diagnostics.Process]::GetCurrentProcess()
+    $tree=[Zaslon.AppReader]::Processes(@($me.ProcessName))
+    Assert-Equal 'read own process' ($tree.Id -contains $PID) $true
+    Assert-Equal 'empty owner table' ([Zaslon.AppReader]::Audit(@(),@()).Length) 0
+    $null=[Zaslon.AppReader]::Audit($tree,@())
+    # Локальная коллекция повторяет Add/Item/Remove. Системные правила не открываются.
+    $store=[pscustomobject]@{Data=@{}; History=@(); Policy=$true}
+    $store | Add-Member ScriptMethod Add { param($r) $this.History+='add';$this.Data[$r.Name]=$r }
+    $store | Add-Member ScriptMethod Remove { param($n) $this.History+='remove';$this.Data.Remove($n) }
+    $store | Add-Member ScriptMethod Item { param($n) $this.Data[$n] }
+    $firewall=@{Rules=$store}
+    function Get-NetFirewallRule {
+        param($PolicyStore,$Group,$ErrorAction)
+        if (!$store.Policy) { return }
+        foreach ($r in $store.Data.Values) {
+            if ($r.Grouping -eq $Group) { [pscustomobject]@{Enabled='True';Action='Block';PrimaryStatus='OK';DisplayName=$r.Name} }
+        }
+    }
+    $state=New-AppState
+    $pair=@($id,'S-1-15-2-123456-234567-345678-456789-567890-678901-789012')
+    function Test-RuleTransition($filter) { Sync-AppRules $pair $filter $firewall @($store.Data.Values) $state }
+    Test-RuleTransition '*'
+    Assert-Equal 'initial hold' $state.Count 4
+    $store.History=@()
+    Test-RuleTransition $source
+    Assert-Equal 'verify replacements before removing old' ($store.History -join '/') 'add/add/add/add/remove/remove/remove/remove'
+    Test-RuleTransition $source
+    Assert-Equal 'no rewrites' $state.Changed 0
+    $bad=@($store.Data.Values)[0]
+    $bad.Enabled=$false
+    Test-RuleTransition $source
+    Assert-Equal 'repair disabled' $state.Changed 1
+    $store.Remove(@($store.Data.Keys)[0])
+    Test-RuleTransition $source
+    Assert-Equal 'repair removed' $state.Changed 1
+    $store.Policy=$false
+    Assert-Equal 'ineffective policy fails' (Test-Throws {Test-RuleTransition '*'}) $true
+    Assert-Equal 'previous rules still present' $store.Data.Count 8
+    $store.Policy=$true
+    Test-RuleTransition '*'
+    Assert-Equal 'recover' $store.Data.Count 4
+    Sync-AppRules @() '*' $firewall @($store.Data.Values) $state
+    Assert-Equal 'empty list' $store.Data.Count 0
+    Assert-Equal 'no UDP proof without socket' (Test-UdpDrop @{Type='Udp';Outcome='Silent'}) $false
+    Assert-Equal 'answered is never denied' (Test-UdpDrop @{Type='Udp';Outcome='Answered';Client=$true}) $false
+}

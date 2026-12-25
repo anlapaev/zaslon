@@ -469,6 +469,16 @@
                   </Button>
                 </Grid>
               </Border>
+              <Border Style="{StaticResource Row}">
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                  <Path x:Name="StrictDot" Style="{StaticResource RowIco}" Data="{StaticResource IcoWall}"/>
+                  <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <TextBlock x:Name="StrictTitle" Style="{StaticResource RowTitle}"/>
+                    <TextBlock x:Name="StrictDetail" Style="{StaticResource RowDetail}"/>
+                  </StackPanel>
+                </Grid>
+              </Border>
               <Border Style="{StaticResource Row}" BorderThickness="0">
                 <Grid>
                   <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/></Grid.ColumnDefinitions>
@@ -670,7 +680,7 @@
           <TextBlock Text="Программы" Style="{StaticResource Header}"/>
           <Border Style="{StaticResource Panel}" Padding="14,13">
             <StackPanel>
-              <TextBlock Text="Какие программы закрывать" Style="{StaticResource Hint}" Margin="0,0,0,8"/>
+              <TextBlock Text="Строгий режим действует для выбранных программ и их пакетов. При паузе и без VPN доступ к сети закрыт. Общие дочерние процессы проверяются отдельно." Style="{StaticResource Hint}" Margin="0,0,0,8"/>
               <WrapPanel x:Name="AppChips"/>
               <Button x:Name="AddApp" Style="{StaticResource BtnLink}" Content="Добавить программу"
                       HorizontalAlignment="Left" Margin="-8,2,0,0"/>
@@ -786,7 +796,7 @@
               <TextBlock x:Name="SetupCountryNames" Style="{StaticResource Hint}" Margin="1,5,0,0"/>
               <TextBlock Text="Программы под защитой" Style="{StaticResource Header}"/>
               <TextBox x:Name="SetupApps" AutomationProperties.Name="Имена программ" TextWrapping="Wrap" MaxHeight="104" VerticalScrollBarVisibility="Auto"/>
-              <TextBlock Style="{StaticResource Hint}" Text="Имена процессов через запятую, без .exe. При срабатывании защиты Заслон закроет эти программы." Margin="1,6,0,0"/>
+              <TextBlock Style="{StaticResource Hint}" Text="Имена процессов через запятую, без .exe. Заслон ограничит сеть для найденных файлов и их пакетов. Исключения VPN для них не действуют." Margin="1,6,0,0"/>
               <Button x:Name="SetupLoad" Style="{StaticResource BtnLink}" Content="Загрузить настройки из файла" HorizontalAlignment="Left" Margin="-7,14,0,0"/>
             </StackPanel>
             <StackPanel x:Name="SetupRules" Visibility="Collapsed">

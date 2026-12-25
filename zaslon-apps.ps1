@@ -1,0 +1,379 @@
+﻿# Строгий режим. Эти запреты не зависят от списка исключений AmneziaVPN.
+$AppGroup = 'Zaslon Apps'
+function Get-BlockedSources([string[]]$Tunnel) {
+    if (!$Tunnel.Count) { return '*' }
+    $parts = foreach ($length in 4,16) {
+        $all = if ($length -eq 4) { '0.0.0.0' } else { '::' }
+        $last = if ($length -eq 4) { '255.255.255.255' } else { 'ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff' }
+        # Разрешаем один адрес каждого семейства. Лишние адреса остаются закрыты.
+        $ip = $Tunnel | ForEach-Object { [ipaddress]::Parse($_) } |
+            Where-Object { $_.GetAddressBytes().Length -eq $length } | Select-Object -First 1
+        if (!$ip) {
+            if ($length -eq 4) { '0.0.0.0/1'; '128.0.0.0/1' } else { '::/1'; '8000::/1' }
+            continue
+        }
+        if ([ipaddress]::IsLoopback($ip) -or $ip.IsIPv6LinkLocal -or $ip.IsIPv6Multicast -or
+            $ip.ToString() -in $all,$last) { throw 'Недопустимый адрес VPN.' }
+        $before = $ip.GetAddressBytes()
+        $after = $ip.GetAddressBytes()
+        $i = $length-1
+        while ($before[$i] -eq 0) { $before[$i--] = 255 }
+        $before[$i]--
+        $i = $length-1
+        while ($after[$i] -eq 255) { $after[$i--] = 0 }
+        $after[$i]++
+        "$all-$([ipaddress]::new($before))"
+        "$([ipaddress]::new($after))-$last"
+    }
+    $parts -join ','
+}
+
+function Get-AppHold($Run,$Facts,$Settings,[datetime]$Now) {
+    if ($Run.Mode -ne 'Protect' -or $Facts.Paused) { return 'Общая защита приостановлена' }
+    if ($Run.Travel -or $Facts.Foreign -or $Facts.CountryHold) { return 'Ограничение по стране или режим поездки' }
+    if (!$Facts.VpnUp -or !$Facts.Online -or !$Run.Tunnel.Count) { return 'Нет связи через VPN' }
+    if (!$Facts.LockOk -or $Facts.Problems.Count -or $Run.LeakFound.Count) { return 'Проверьте защиту сети' }
+    if (!$Run.LinkVerified -or !$Run.PulseAt -or ($Now-$Run.PulseAt).TotalSeconds -gt (2*$Settings.PulseSeconds+6)) { return 'Проверяю связь через VPN' }
+    if ($Settings.CheckCountry -and (!$Run.CountryOkAt -or ($Now-$Run.CountryOkAt).TotalSeconds -ge 30)) { return 'Жду подтверждения страны' }
+    if ($Run.LeakProof -notin 'Proven','Masked' -or !$Run.LeakAt -or ($Now-$Run.LeakAt).TotalSeconds -gt (2*$Settings.LeakTestSeconds+10)) { return 'Жду проверки утечек' }
+    ''
+}
+
+function New-AppRule([string]$Id,[string]$Sources,[int]$Direction,[string]$Group = $AppGroup) {
+    $rule = New-Object -ComObject HNetCfg.FWRule
+    $rule.Name = "$Group $([guid]::NewGuid().ToString('N'))"
+    $rule.Grouping = $Group
+    $rule.Description = 'Строгий режим Заслона. Ограничение по исходному адресу и программе.'
+    $rule.Action = 0
+    $rule.Direction = $Direction
+    $rule.Protocol = 256
+    $rule.InterfaceTypes = 'All'
+    $rule.Profiles = 2147483647
+    if ($Id -match '^S-1-15-2-(\d+-){6}\d+$') { $rule.LocalAppPackageId = $Id }
+    elseif ($Id -match '^[a-z]:\\[^*?%"<>|:]+\.exe$') { $rule.ApplicationName = $Id }
+    else { throw 'Невозможно определить программу для правила.' }
+    if ($Sources -ne '*') { $rule.LocalAddresses = $Sources }
+    $rule.Enabled = $true
+    $rule
+}
+
+function Get-AppIdentity($Rule) {
+    if ($Rule.ApplicationName) { $Rule.ApplicationName } else { $Rule.LocalAppPackageId }
+}
+
+function Test-AppRule($Rule,[string]$Id,[int]$Direction,[string]$Sources) {
+    $Rule.Enabled -and $Rule.Action -eq 0 -and $Rule.Direction -eq $Direction -and
+    $Rule.Protocol -eq 256 -and $Rule.Profiles -eq 2147483647 -and !$Rule.ServiceName -and
+    $Rule.InterfaceTypes -eq 'All' -and !$Rule.Interfaces -and $Rule.RemoteAddresses -eq '*' -and
+    !$Rule.LocalUserOwner -and !$Rule.LocalUserAuthorizedList -and !$Rule.RemoteUserAuthorizedList -and
+    !$Rule.RemoteMachineAuthorizedList -and !$Rule.SecureFlags -and
+    !($Rule.ApplicationName -and $Rule.LocalAppPackageId) -and (Get-AppIdentity $Rule) -eq $Id -and
+    $Rule.LocalAddresses -eq $Sources
+}
+
+# Снимки процессов и таблиц владельцев сокетов. Командные строки и содержимое пакетов не читаем.
+function Initialize-AppReader {
+    if ('Zaslon.AppReader' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Net;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+namespace Zaslon {
+ public class AppProcess {
+    public int Id, Parent;
+    public string Name, Path;
+    public long Started;
+    public bool Child;
+ }
+ public static class AppReader {
+    const string IP="iphlpapi.dll";
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32),DllImport(IP)]
+    static extern int GetExtendedTcpTable(byte[] b,ref int size,bool sort,int af,int kind,int reserved);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32),DllImport(IP)]
+    static extern int GetExtendedUdpTable(byte[] b,ref int size,bool sort,int af,int kind,int reserved);
+    [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
+    struct Entry {
+        public int Size,Use,Id;
+        public IntPtr Heap;
+        public int Module,Threads,Parent,Priority,Flags;
+        [MarshalAs(UnmanagedType.ByValTStr,SizeConst=260)] public string File;
+    }
+    [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr CreateToolhelp32Snapshot(int flags,int id);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool Process32FirstW(IntPtr snap,ref Entry e);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool Process32NextW(IntPtr snap,ref Entry e);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr snap);
+    static Dictionary<int,long> retained=new Dictionary<int,long>();
+    static string previous="";
+    public static AppProcess[] Processes(string[] names) {
+        var match=new HashSet<string>(names,StringComparer.OrdinalIgnoreCase);
+        var all=new List<Entry>();
+        var snap=CreateToolhelp32Snapshot(2,0);
+        if(snap==new IntPtr(-1)) throw new Win32Exception();
+        try {
+            var e=new Entry(); e.Size=Marshal.SizeOf(e);
+            if(!Process32FirstW(snap,ref e)) throw new Win32Exception();
+            do { all.Add(e); } while(Process32NextW(snap,ref e));
+            if(Marshal.GetLastWin32Error()!=18) throw new Win32Exception();
+        } finally { CloseHandle(snap); }
+        string key=String.Join("|",names);
+        if(previous!=key){ retained.Clear(); previous=key; }
+        var result=new Dictionary<int,AppProcess>();
+        bool added;
+        do {
+            added=false;
+            foreach(var entry in all) {
+                if(result.ContainsKey(entry.Id)) continue;
+                string name=System.IO.Path.GetFileNameWithoutExtension(entry.File);
+                bool root=match.Contains(name);
+                AppProcess parent;
+                result.TryGetValue(entry.Parent,out parent);
+                long saved;
+                bool known=retained.TryGetValue(entry.Id,out saved);
+                if(!root && parent==null && !known) continue;
+                var p=new AppProcess{Id=entry.Id,Parent=entry.Parent,Name=name,Child=!root};
+                try {
+                    using(var proc=System.Diagnostics.Process.GetProcessById(entry.Id)){
+                        p.Started=proc.StartTime.ToFileTimeUtc();
+                        if(!root && saved!=p.Started && (parent==null || parent.Started>p.Started)) continue;
+                        p.Path=proc.MainModule.FileName;
+                    }
+                } catch(ArgumentException){continue;} catch(InvalidOperationException){continue;}
+                  catch(Win32Exception){p.Path=null;}
+                result[p.Id]=p; added=true;
+            }
+        } while(added);
+        retained.Clear();
+        foreach(var p in result.Values) if(p.Started>0) retained[p.Id]=p.Started;
+        return new List<AppProcess>(result.Values).ToArray();
+    }
+    public static string[] Audit(AppProcess[] apps,string[] allowed) {
+        var names=new Dictionary<int,string>();
+        foreach(var p in apps) names[p.Id]=p.Name;
+        var found=new HashSet<string>();
+        if(names.Count==0) return new string[0];
+        foreach(bool tcp in new[]{true,false}) foreach(bool v6 in new[]{false,true}) {
+            int af=v6?23:2, size=0;
+            // MIB_TCP[6]ROW_OWNER_PID и MIB_UDP[6]ROW_OWNER_PID.
+            int width=tcp?(v6?56:24):(v6?28:12);
+            byte[] data=null;
+            for(int retry=0;retry<5;retry++){
+                int err=tcp?GetExtendedTcpTable(data,ref size,false,af,5,0):
+                            GetExtendedUdpTable(data,ref size,false,af,1,0);
+                if(err==0) break;
+                if(err!=122 || retry==4) throw new Win32Exception(err);
+                data=new byte[size+width*16];
+            }
+            int count=BitConverter.ToInt32(data,0);
+            if(count<0 || count>(size-4)/width) throw new InvalidOperationException();
+            for(int j=0;j<count;j++) {
+                int pos=4+j*width;
+                string name;
+                if(!names.TryGetValue(BitConverter.ToInt32(data,pos+width-4),out name)) continue;
+                if(tcp && BitConverter.ToInt32(data,pos+(v6?48:0))!=5) continue;
+                var bytes=new byte[v6?16:4];
+                Array.Copy(data,pos+(tcp&&!v6?4:0),bytes,0,bytes.Length);
+                var ip=new IPAddress(bytes);
+                if(ip.IsIPv4MappedToIPv6) ip=ip.MapToIPv4();
+                if(IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any)) continue;
+                if(Array.IndexOf(allowed,ip.ToString())<0)
+                    found.Add(name+" · "+(tcp?"TCP":"UDP")+" · "+(v6?"IPv6":"IPv4"));
+            }
+        }
+        return new List<string>(found).ToArray();
+    }
+ }
+}
+'@
+}
+
+function Get-InstalledAppTargets([string[]]$Names) {
+    $root='HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion'
+    $packages=@()
+    if ('claude' -in $Names) { $packages+='Claude' }
+    if ('codex' -in $Names -or 'ChatGPT' -in $Names) { $packages+='OpenAI.Codex' }
+    if ('ChatGPT' -in $Names) { $packages+='OpenAI.ChatGPT' }
+    if ($packages -and (Test-Path "$root\AppModel\Repository\Packages")) {
+        foreach ($key in Get-ChildItem "$root\AppModel\Repository\Packages") {
+            if (($key.PSChildName -split '_')[0] -notin $packages) { continue }
+            $folder=$key.GetValue('PackageRootFolder')
+            if (!$folder -or $folder -notlike "$env:ProgramFiles\WindowsApps\*") { continue }
+            # Полные пути нужны и для обычных Win32-процессов внутри пакета.
+            Get-ChildItem -LiteralPath $folder -Filter '*.exe' -Recurse -File | ForEach-Object FullName
+        }
+        foreach ($key in Get-ChildItem "$root\AppContainer\Mappings" -ErrorAction SilentlyContinue) {
+            if (($key.GetValue('Moniker') -split '_')[0] -in $packages -and $key.PSChildName -match '^S-1-15-2-(\d+-){6}\d+$') { $key.PSChildName }
+        }
+    }
+    foreach ($name in $Names) {
+        if ($name -notmatch '^[\w.-]+$' -or $name -match $ProtectedApps -or $name -match $NeverClose) { continue }
+        foreach ($hive in 'HKCU:','HKLM:') {
+            $key=Get-Item -LiteralPath "$hive\Software\Microsoft\Windows\CurrentVersion\App Paths\$name.exe" -ErrorAction SilentlyContinue
+            if ($key) {
+                $file=([string]$key.GetValue('')).Trim('"')
+                if ($file -match '^[a-z]:\\' -and [IO.Path]::GetFileName($file) -eq "$name.exe" -and [IO.File]::Exists($file)) { $file }
+            }
+        }
+        $file="$env:LOCALAPPDATA\Programs\$name\$name.exe"
+        if ([IO.File]::Exists($file)) { $file }
+        $file="$HOME\.local\bin\$name.exe"
+        if ([IO.File]::Exists($file)) { $file }
+    }
+}
+
+# Сначала проверяем новую пару запретов и только после этого снимаем прежнюю.
+function Sync-AppRules([string[]]$Targets,[string]$Sources,$Fw,[object[]]$Existing,$State,[string]$Group=$AppGroup) {
+    $wanted=@{}
+    foreach ($id in $Targets) {
+        foreach ($dir in 2,1) { $wanted["$dir|$id"]=@{ Id=$id; Direction=$dir } }
+    }
+    $remove=@()
+    $keep=@{}
+    foreach ($item in $Existing) {
+        if ($item.Grouping -ne $Group -or !$item.Name.StartsWith("$Group ")) { continue }
+        $id=Get-AppIdentity $item
+        $key="$($item.Direction)|$id"
+        if ($wanted.ContainsKey($key) -and (Test-AppRule $item $id $item.Direction $Sources)) {
+            $keep[$item.Name]=$true
+            $wanted.Remove($key)
+        } else { $remove+=$item.Name }
+    }
+    foreach ($spec in $wanted.Values) {
+        $new=New-AppRule $spec.Id $Sources $spec.Direction $Group
+        $Fw.Rules.Add($new)
+        $saved=$Fw.Rules.Item($new.Name)
+        if ($saved.Grouping -ne $Group -or !(Test-AppRule $saved $spec.Id $spec.Direction $Sources)) {
+            throw 'Windows не подтвердила параметры запрета.'
+        }
+        $keep[$new.Name]=$true
+    }
+    if ($keep.Count -and ($wanted.Count -or $remove.Count -or (Get-Date) -ge $State.CheckAt)) {
+        $active=@{}
+        foreach ($rule in Get-NetFirewallRule -PolicyStore ActiveStore -Group $Group -ErrorAction Stop) {
+            if ($rule.Enabled -eq 'True' -and $rule.Action -eq 'Block' -and $rule.PrimaryStatus -eq 'OK') {
+                $active[$rule.DisplayName]=$true
+            }
+        }
+        foreach ($name in $keep.Keys) {
+            if (!$active[$name]) { throw 'Правило программ отсутствует в действующей политике Windows.' }
+        }
+        $State.CheckAt=(Get-Date).AddSeconds(20)
+    }
+    foreach ($name in $remove) {
+        if ($keep[$name]) { throw 'Повторяется имя правила программ.' }
+        $Fw.Rules.Remove($name)
+    }
+    $State.Count=$keep.Count
+    $State.Sources=$Sources
+    $State.Changed=$wanted.Count
+}
+
+function New-AppState {
+    @{ Targets=@(); Learned=@{}; Names=''; CheckAt=[datetime]::MinValue; ScanAt=[datetime]::MinValue
+       Count=0; Children=0; Shared=0; Missing=@(); Alerts=@(); Hold='Проверяю программы'; Error=''; Sources='' }
+}
+
+function Update-AppTargets($State,[string[]]$Names,[object[]]$Processes,[datetime]$Now) {
+    $key=$Names -join '|'
+    if ($key -ne $State.Names -or $Now -ge $State.ScanAt) {
+        $State.Installed=@(Get-InstalledAppTargets $Names)
+        $State.Names=$key
+        $State.ScanAt=$Now.AddSeconds(45)
+        foreach ($file in @($State.Learned.Keys)) {
+            if ([IO.Path]::GetFileNameWithoutExtension($file) -notin $Names -or ![IO.File]::Exists($file)) { $State.Learned.Remove($file) }
+        }
+    }
+    $targets=@{}
+    foreach ($id in $State.Installed) { $targets[$id]=$true }
+    foreach ($p in $Processes) {
+        if (!$p.Child -and $p.Path -and $p.Name -notmatch $ProtectedApps -and $p.Name -notmatch $NeverClose) {
+            $State.Learned[$p.Path]=$true
+        }
+    }
+    foreach ($file in $State.Learned.Keys) { $targets[$file]=$true }
+    $State.Targets=@($targets.Keys)
+    $known=@(foreach ($id in $State.Targets) { [IO.Path]::GetFileNameWithoutExtension($id) })
+    $State.Missing=@($Names | Where-Object { $_ -notin $known })
+    $State.Children=0
+    $State.Shared=0
+    $sharedNames=@{}
+    foreach ($p in $Processes) {
+        if ($p.Child) {
+            $State.Children++
+            if (!$p.Path -or !$targets[$p.Path]) {
+                $State.Shared++
+                if ($p.Name) { $sharedNames[$p.Name]=$true }
+            }
+        } elseif (!$p.Path -or !$targets[$p.Path]) { $State.Missing+=@($p.Name) }
+    }
+    $State.SharedNames=@($sharedNames.Keys | Sort-Object)
+}
+
+function Set-AppBarrier($State,[string]$Sources) {
+    $existing=@(Get-ZaslonFwRule | Where-Object Grouping -eq $AppGroup)
+    Sync-AppRules $State.Targets $Sources (Get-Fw) $existing $State
+    if ($State.Changed -or $existing.Count -ne $State.Count) { $script:fwSnap=$null }
+}
+
+function Close-AppNetwork([string]$Reason) {
+    if ($Mock) { return }
+    $guard=$run.Apps
+    $guard.Hold=$Reason
+    $run.LinkVerified=$false
+    $run.CountryOkAt=[datetime]::MinValue
+    $run.LeakProof=''
+    $guard.CheckAt=[datetime]::MinValue
+    $script:fwSnap=$null
+    Set-AppBarrier $guard '*'
+}
+
+function Update-AppProtection {
+    $guard=$run.Apps
+    $now=Get-Date
+    $vpn=@($run.Net | Where-Object { $_.Name -eq $Config.VpnAdapter -and $_.Up })
+    $run.Tunnel=@()
+    if ($vpn.Count -eq 1) {
+        $run.Tunnel=@($vpn[0].IPv4 | Where-Object { $_ -and $_ -notlike '169.254.*' } | Select-Object -First 1)
+        $run.Tunnel+=@($vpn[0].IPv6 | Where-Object { $_ } | Select-Object -First 1)
+    }
+    $hold=Get-AppHold $run $facts $Config $now
+    if ($Mock) {
+        $guard.Hold=$hold
+        $guard.Count=2*@($Config.CloseApps).Count
+        return
+    }
+    $names=@($Config.CloseApps)
+    $procs=[Zaslon.AppReader]::Processes($names)
+    Update-AppTargets $guard $names $procs $now
+    $alerts=@([Zaslon.AppReader]::Audit($procs,$run.Tunnel))
+    if ($alerts.Count -and !$guard.Alerts.Count) {
+        Show-Note 'Обнаружен адрес вне VPN' ($alerts -join ', ') 'Warning'
+    }
+    $guard.Alerts=$alerts
+    if ($alerts.Count) { $hold='Сокет вне VPN. Проверьте журнал' }
+    $sources=if ($hold) { '*' } else { Get-BlockedSources $run.Tunnel }
+    $old=$guard.Sources
+    Set-AppBarrier $guard $sources
+    if ($old -eq $sources -and $guard.Changed) {
+        Write-ZaslonLog "Программы | добавлено или восстановлено правил: $($guard.Changed)"
+    }
+    if ($hold -ne $guard.Hold -or $guard.Error) {
+        Write-ZaslonLog ("Программы | " + $(if ($hold) { $hold } else { 'Доступ через VPN. Правила Windows проверены.' }))
+    }
+    $guard.Hold=$hold
+    $guard.Error=''
+}
+
+# Windows может принять UDP-датаграмму в сокет и затем отбросить ее.
+# Учитываем только событие этого процесса, порта и адреса за время проверки.
+function Test-UdpDrop($Probe) {
+    if (!$Probe.Client -or $Probe.Type -ne 'Udp' -or $Probe.Outcome -ne 'Silent') { return $false }
+    try {
+        $endpoint=$Probe.Client.Client.LocalEndPoint
+        if (!$endpoint.Port -or !$Probe.Remote -or !$Probe.Port) { return $false }
+        $path=[Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        $events=(& "$env:windir\System32\netsh.exe" wfp show netevents file=- protocol=17 "appid=$path" "localaddr=$($endpoint.Address)" "localport=$($endpoint.Port)" "remoteaddr=$($Probe.Remote)" "remoteport=$($Probe.Port)" timewindow=6) -join ' '
+        $LASTEXITCODE -eq 0 -and $events -match 'FWPM_NET_EVENT_TYPE_(PUBLIC_)?CLASSIFY_DROP'
+    } catch { $false }
+}

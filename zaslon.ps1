@@ -27,12 +27,13 @@ param(
     [string]$UpdateSource = ''                 # откуда брать обновления (по умолчанию из source.txt)
 )
 
-$AppVersion = '3.16'
+$AppVersion = '3.17'
 
 $ErrorActionPreference = 'Stop'
 if ($SelfTest) { $Mock = $true }
 
 . (Join-Path $PSScriptRoot 'zaslon-core.ps1')
+. (Join-Path $PSScriptRoot 'zaslon-apps.ps1')
 
 $ConfigFile = Join-Path $PSScriptRoot 'config.json'
 $script:configHash = (Get-FileHash -LiteralPath $ConfigFile).Hash
@@ -108,7 +109,8 @@ function Get-RealNetwork {
             if ($entry.Address.AddressFamily -eq 'InterNetwork') { $entry.Address.ToString() }
         })
         $v6 = @(foreach ($entry in $props.UnicastAddresses) {
-            if ($entry.Address.AddressFamily -eq 'InterNetworkV6' -and ($entry.Address.GetAddressBytes()[0] -band 0xE0) -eq 0x20) {
+            if ($entry.Address.AddressFamily -eq 'InterNetworkV6' -and (($entry.Address.GetAddressBytes()[0] -band 0xE0) -eq 0x20 -or
+                ($nic.Name -eq $Config.VpnAdapter -and ($entry.Address.GetAddressBytes()[0] -band 0xFE) -eq 0xFC))) {
                 $entry.Address.ToString()
             }
         })
@@ -141,7 +143,7 @@ function Get-DemoNetwork {
 function Get-Network { if ($Mock) { Get-DemoNetwork } else { Get-RealNetwork } }
 
 function Get-NetworkFingerprint([object[]]$Net) {
-    @(foreach ($nic in $Net) { "$($nic.Name):$($nic.Up):$($nic.IPv4 -join ','):$($nic.IPv6 -join ',')" }) -join ';'
+    @(foreach ($nic in $Net) { "$($nic.Name):$($nic.Index):$($nic.Up):$($nic.IPv4 -join ','):$($nic.IPv6 -join ','):$($nic.Gateway -join ',')" }) -join ';'
 }
 
 function Get-PhysicalNic([object[]]$Net) {
@@ -270,14 +272,14 @@ $script:inTick = $false
 $script:fwSnap = $null
 function Get-ZaslonFwRule {
     if ($script:inTick -and $null -ne $script:fwSnap) { return $script:fwSnap }
-    $groups = @($LockGroup, $CountryGroup, $TravelGroup) + $OldGroups
+    $groups = @($LockGroup, $CountryGroup, $TravelGroup, $AppGroup) + $OldGroups
     if ($Mock) { $all = $demo.Rules } else { $all = (Get-Fw).Rules }
     $list = @(foreach ($rule in $all) { if ($groups -contains $rule.Grouping) { $rule } })
     if ($script:inTick) { $script:fwSnap = $list }
     $list
 }
 
-function Get-OurRule { @(Get-ZaslonFwRule | Where-Object { $_.Grouping -ne $TravelGroup }) }
+function Get-OurRule { @(Get-ZaslonFwRule | Where-Object { $_.Grouping -notin $TravelGroup,$AppGroup }) }
 
 function Add-Rule($Spec) {
     $script:fwSnap = $null
@@ -365,7 +367,7 @@ if ($Off) {
         Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*zaslon.ps1*' -and $_.CommandLine -notmatch '\s-Off\b' } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
     Remove-AllRules
-    @((Get-Fw).Rules | Where-Object { $_.Grouping -eq $TravelGroup }) | ForEach-Object { (Get-Fw).Rules.Remove($_.Name) }
+    @((Get-Fw).Rules | Where-Object { $_.Grouping -in $TravelGroup,$AppGroup }) | ForEach-Object { (Get-Fw).Rules.Remove($_.Name) }
     try { [void](Sync-HostsFile $false) } catch { }
     [void][System.Windows.Forms.MessageBox]::Show(
         "Заслон выключен, все запреты сняты. Интернет работает и без VPN.`n`nВключить снова: install.cmd.", 'Заслон')
@@ -417,6 +419,7 @@ function Start-LaunchGuard {
 }
 
 $run = @{
+    Apps = New-AppState; LinkVerified = $false; Tunnel = @()
     Day = $null; LastTick = $null
     Servers = @(); Expected = @{}; CountryRule = $null; CountrySince = $null
     Net = @(); LastFp = ''; NextFull = Get-Date; NextServerScan = Get-Date; NextPolicy = Get-Date; Policy = @()
@@ -869,7 +872,7 @@ function Stop-LeakTest {
 }
 
 function New-LeakProbe([string]$Type, [string]$Kind, [string]$Local, [string]$Remote, [int]$Port, [bool]$Control = $false) {
-    $probe = @{ Type = $Type; Kind = $Kind; Control = $Control; Client = $null; Task = $null; Outcome = 'Silent' }
+    $probe = @{ Type = $Type; Kind = $Kind; Control = $Control; Client = $null; Task = $null; Outcome = 'Silent'; Remote=$Remote; Port=$Port }
     try {
         $localEnd = New-Object System.Net.IPEndPoint ([System.Net.IPAddress]::Parse($Local)), 0
         $remoteIp = [System.Net.IPAddress]::Parse($Remote)
@@ -978,6 +981,7 @@ function Step-LeakTest {
     if ($age -lt 2.5 -or ($pending -gt 0 -and $age -lt 4)) { return }
     foreach ($probe in $job.Probes) {
         $probe.Outcome = Get-ProbeOutcome $probe
+        if (Test-UdpDrop $probe) { $probe.Outcome='Denied' }
         try { if ($probe.Client) { $probe.Client.Dispose() } } catch { }
     }
     $run.LeakJob = $null
@@ -1063,6 +1067,7 @@ function Complete-CountryCheck([object[]]$Results) {
     $run.CountryAt = Get-Date
     $verdict = Get-SourceVerdict $Results $Config.AllowedCountries
     if ($verdict.Verdict -eq 'Ok') { $run.CountryOkAt = Get-Date }
+    elseif ($verdict.Verdict -eq 'Foreign') { $run.CountryOkAt = [datetime]::MinValue }
     switch (Step-Country $counter $verdict.Verdict) {
         'Foreign' {
             $run.ForeignBy = @($verdict.By)
@@ -1131,6 +1136,7 @@ function Stop-Pulse {
 }
 
 function Complete-Pulse([bool]$Alive) {
+    $run.LinkVerified = $Alive -and $facts.VpnUp -and !$facts.Paused
     $was = $facts.Online
     $facts.Online = Step-Online $run.Pulse $Alive $(if ($Mock) { 1 } else { 2 })
     $run.PulseAt = Get-Date
@@ -1186,6 +1192,7 @@ function Step-Pulse {
 
 # --- режимы: защита, пауза, без VPN ---------------------------------------
 function Suspend-Protection {
+    Close-AppNetwork 'Пауза или работа без VPN'
     Stop-CountryCheck
     Stop-LeakTest
     Remove-AllRules
@@ -1337,9 +1344,16 @@ function Get-StatusView {
     switch ($state) {
         'Protected' {
             $bypassCount = @($run.ActiveBypass).Count
-            $text = if ($bypassCount) { "VPN подключен. Мимо него идут только разрешенные сайты-исключения (адресов: $bypassCount)." }
-                else { 'VPN подключен. Мимо него ни одна программа в сеть не выйдет.' }
+            $text = if ($bypassCount) { 'Для программ под защитой исключения VPN не действуют. Другие программы могут использовать исключения.' }
+                else { 'Соединение через VPN работает. Состояние правил для программ показано ниже.' }
             $view += @{ Color = $palette.Green; Mark = $marks.Check; Title = 'Защита работает'; Text = $text }
+            if (!$Mock -and ($run.Apps.Hold -or $run.Apps.Missing.Count -or $run.Apps.Alerts.Count -or $run.Apps.Shared)) {
+                $view.Color=$palette.Orange
+                $view.Mark=$marks.Bang
+                $view.Title=if ($run.Apps.Hold) { 'Доступ программ ограничен' } else { 'VPN подключен' }
+                $view.Text=if ($run.Apps.Hold) { $run.Apps.Hold } elseif ($run.Apps.Missing.Count) { 'Для части программ не найден исполняемый файл.' }
+                    else { 'Файлы приложений под защитой. Общие дочерние процессы доступны только для наблюдения.' }
+            }
             if (Test-ClaudeReady) { $view.Primary = @{ Text = 'Открыть Claude'; Action = 'OpenClaude' } }
         }
         'Closed' {
@@ -1399,13 +1413,13 @@ function Get-StatusView {
         'Paused' {
             if ($run.Mode -eq 'NoVpn') {
                 $view += @{ Color = $palette.Indigo; Mark = $marks.Pause; Title = 'Работа без VPN'
-                    Text = "Защита выключена, пока вы ее не включите. Сайты видят ваш настоящий адрес; страна по-прежнему проверяется.$(if (-not $facts.Online) { ' Сейчас нет интернета.' })"
+                    Text = 'Программы из списка остаются без сети. Другие программы могут подключаться напрямую.'
                     Primary = @{ Text = 'Включить защиту'; Action = 'AskProtect' } }
                 if (Test-ClaudeReady) { $view.Secondary = @{ Text = 'Открыть Claude'; Action = 'OpenClaude' } }
             }
             else {
                 $view += @{ Color = $palette.Indigo; Mark = $marks.Pause; Title = "Пауза до $($run.PauseUntil.ToString('HH:mm'))"
-                    Text = "Интернет работает без VPN. Защита вернется сама через $(Format-Span ($run.PauseUntil - (Get-Date)))."
+                    Text = "Выбранным программам сеть закрыта. Общая защита вернется через $(Format-Span ($run.PauseUntil - (Get-Date)))."
                     Primary = @{ Text = 'Включить защиту'; Action = 'AskProtect' }
                     Secondary = @{ Text = '+15 минут'; Action = 'ExtendPause' } }
             }
@@ -1451,7 +1465,7 @@ foreach ($key in $trayLooks.Keys) { $icons[$key] = New-ShieldIcon $trayLooks[$ke
 function Update-Tray {
     if (-not $run.FactsReady) { return }
     $view = Get-StatusView
-    $script:tray.Icon = $icons[$view.State]
+    $script:tray.Icon = if ($view.State -eq 'Protected' -and $view.Mark -eq $marks.Bang) { $icons.Broken } else { $icons[$view.State] }
     $title = "Заслон$(if ($Mock) { ' ДЕМО' }): $($view.Title)$(if ($run.Travel) { ' · поездка' })"
     $script:tray.Text = $title.Substring(0, [math]::Min(63, $title.Length))
     $trayProtect.Checked = $run.Mode -eq 'Protect'
@@ -1855,7 +1869,7 @@ function Test-ConnectionGood {
     $state = Get-ShieldState $facts
     $stateOk = $state -eq 'Protected' -or ($state -eq 'Paused' -and $facts.Online)
     $countryOk = -not $Config.CheckCountry -or ((Get-Date) - $run.CountryOkAt).TotalSeconds -lt 30
-    $stateOk -and $countryOk
+    $stateOk -and $countryOk -and !$run.Apps.Hold -and !$run.Apps.Error -and 'claude' -notin $run.Apps.Missing
 }
 function Test-ClaudeReady { (Test-ConnectionGood) -and -not $run.ClaudeRunning -and -not $run.Travel }
 
@@ -1941,14 +1955,13 @@ function Request-Travel {
 }
 
 function Request-NoVpn {
-    Show-Dialog 'Работать без VPN?' ('Программы будут выходить в интернет напрямую, и сайты, в том числе Claude, увидят ваш настоящий адрес. ' +
-        'Страна по-прежнему проверяется. Защита не включится сама – только когда вы выберете «Защита».') @(
+    Show-Dialog 'Работать без VPN?' 'Для программ из списка доступ к сети останется закрыт. Остальные смогут подключаться напрямую. Чтобы вернуть защиту, выберите «Защита».' @(
         @{ Text = 'Работать без VPN'; Primary = $true; Do = { Set-Mode 'NoVpn' } }
         @{ Text = 'Отмена'; Do = { } })
 }
 
 function Request-Pause {
-    Show-Dialog 'Пауза: на сколько?' 'Интернет будет работать без VPN, потом защита включится сама. Вернуть ее раньше можно в любой момент.' @(
+    Show-Dialog 'Пауза: на сколько?' 'Программам из списка сеть останется закрыта. Остальные смогут работать без VPN до конца паузы.' @(
         @{ Text = '5 минут – войти в Wi-Fi гостиницы'; Do = { Set-Mode 'Paused' 5 } }
         @{ Text = '15 минут'; Primary = $true; Do = { Set-Mode 'Paused' 15 } }
         @{ Text = '1 час'; Do = { Set-Mode 'Paused' 60 } }
@@ -2268,9 +2281,20 @@ function Update-MainPage {
     }
     $ui.LeakCheck.IsEnabled = $facts.LockOk -and -not $facts.Paused -and -not $run.LeakJob
 
+    $guard=$run.Apps
+    if ($guard.Error) { Set-Row 'Strict' 'bad' 'Не удалось проверить запреты' $guard.Error }
+    elseif ($guard.Alerts.Count) { Set-Row 'Strict' 'bad' 'Сокет вне VPN' ($guard.Alerts -join ', ') }
+    elseif (!$Config.CloseApps.Count) { Set-Row 'Strict' 'muted' 'Программы не выбраны' 'Добавьте их в настройках' }
+    elseif ($guard.Missing.Count) { Set-Row 'Strict' 'warn' 'Не все программы под защитой' ("Не найден файл · " + ($guard.Missing -join ', ')) }
+    elseif ($guard.Hold) { Set-Row 'Strict' 'warn' 'Программам сеть закрыта' $guard.Hold }
+    else {
+        $detail = if ($guard.Shared) { "Правил $($guard.Count) · только наблюдение за процессами: $($guard.Shared)" }
+                  else { "Правил $($guard.Count) · дочерних процессов $($guard.Children)" }
+        Set-Row 'Strict' $(if ($guard.Shared) { 'warn' } else { 'ok' }) 'Строгий режим программ' $detail 'Правила действуют для файлов и пакетов. Общие дочерние процессы проверяются отдельно.'
+    }
     # правила и брандмауэр
     $firewallIssue = @($facts.Problems | Where-Object { $_ -match 'брандмауэр|политик' })
-    if ($run.Mode -ne 'Protect') { Set-Row 'Guard' 'muted' 'Правила Заслона сняты' 'интернет работает и без VPN' }
+    if ($run.Mode -ne 'Protect') { Set-Row 'Guard' 'muted' 'Общая защита на паузе' 'Отдельные запреты программ остаются в силе' }
     elseif ($firewallIssue) { Set-Row 'Guard' 'bad' 'Брандмауэр не в порядке' ($firewallIssue -join '; ') }
     elseif ($facts.LockOk -and @($facts.Problems).Count) { Set-Row 'Guard' 'bad' 'Правила на месте, но есть обход' ($facts.Problems -join '; ') }
     elseif ($facts.LockOk) {
@@ -2327,7 +2351,12 @@ function Update-LogPage {
         $rows += , @("    $($item.Key)", "$(if ($item.Value.Country) { Get-CountryName $item.Value.Country } else { 'нет ответа' }) · $(Format-Ago $item.Value.At)")
     }
     $rows += @(
-        , @('Утечки', "$(switch ($run.LeakProof) { 'Proven' { 'нет, подтверждено' } 'Masked' { 'нет, закрывает и Amnezia' } 'Leak' { 'НАЙДЕНА' } default { 'нет явного ответа' } }) · $(Format-Ago $run.LeakAt)")
+        , @('Строгий режим', $(if ($run.Apps.Error) { $run.Apps.Error } elseif ($run.Apps.Hold) { $run.Apps.Hold } else { "Правил Windows: $($run.Apps.Count)" }))
+        , @('Дочерние процессы', "Всего $($run.Apps.Children) · только наблюдение $($run.Apps.Shared)")
+        , @('Только наблюдение', $(if ($run.Apps.SharedNames) { $run.Apps.SharedNames -join ', ' } else { 'Нет общих процессов' }))
+        , @('Сокеты вне VPN', $(if ($run.Apps.Alerts.Count) { $run.Apps.Alerts -join ', ' } else { 'Не обнаружены при опросе' }))
+        , @('Файлы не найдены', $(if ($run.Apps.Missing) { $run.Apps.Missing -join ', ' } else { 'Нет пропусков' }))
+        , @('Утечки', "$(switch ($run.LeakProof) { 'Proven' { 'пробы заблокированы' } 'Masked' { 'источник блокировки неизвестен' } 'Leak' { 'НАЙДЕНА' } default { 'недостаточно данных' } }) · $(Format-Ago $run.LeakAt)")
         , @('Без VPN правила держат', $(if ($run.LeakProvenAt -ne $never) { Format-Ago $run.LeakProvenAt } else { 'еще не проверено' }))
         , @('Правила сверены', (Format-Ago $run.RulesAt))
         , @('Связь', "$(if ($facts.Online) { 'есть' } else { 'нет' }) · $(Format-Ago $run.PulseAt)")
@@ -2556,6 +2585,7 @@ function Apply-Setup {
         $script:configHash = Write-ZaslonConfig $ConfigFile $run.SetupHash $next $previousConfig
     }
     $script:Config = $next
+    $run.CountryOkAt = [datetime]::MinValue
     Stop-CountryCheck
     $run.RouteKey = ''
     $run.NextServerScan = $run.NextFull = $run.NextCountry = Get-Date
@@ -2949,6 +2979,7 @@ $ui.SetCountry.add_Click({
         if ($run.UiSync) { return }
         $Config.CheckCountry = [bool]$ui.SetCountry.IsChecked
         Save-Config
+        $run.CountryOkAt=[datetime]::MinValue
         if ($Config.CheckCountry) { $counter.Failures = 0; $run.NextCountry = Get-Date } else { Stop-CountryCheck }
     }
 })
@@ -3122,6 +3153,18 @@ $script:tray.add_MouseClick({
     if ($e.Button -eq 'Left') { Invoke-Safe { Switch-Flyout } }
 })
 $script:tray.add_MouseDoubleClick({ param($s, $e) if ($e.Button -eq 'Left') { Invoke-Safe { $flyout.Hide(); Show-Window } } })
+if (!$Mock) {
+    Initialize-AppReader
+    $guard=$run.Apps
+    $previous=@(Get-ZaslonFwRule | Where-Object Grouping -eq $AppGroup)
+    foreach ($rule in $previous) {
+        if ($rule.ApplicationName -and [IO.Path]::GetFileNameWithoutExtension($rule.ApplicationName) -in $Config.CloseApps) {
+            $guard.Learned[$rule.ApplicationName]=$true
+        }
+    }
+    Update-AppTargets $guard $Config.CloseApps ([Zaslon.AppReader]::Processes($Config.CloseApps)) (Get-Date)
+    Close-AppNetwork 'Проверяю подключение'
+}
 Start-LaunchGuard
 
 # --- запуск -----------------------------------------------------------------
@@ -3162,8 +3205,13 @@ function Invoke-Tick {
     # Сеть сменилась: проверяем все сразу, не дожидаясь расписания.
     $run.Net = @(Get-Network)
     $fingerprint = Get-NetworkFingerprint $run.Net
-    $changed = $fingerprint -ne $run.LastFp
+    $gap = $run.LastTick -and (($now-$run.LastTick).TotalSeconds -gt 6 -or $now -lt $run.LastTick)
+    $changed = $fingerprint -ne $run.LastFp -or $gap
     if ($changed) {
+        Stop-Pulse
+        Stop-LeakTest
+        Close-AppNetwork 'Сеть изменилась'
+        $run.NextPolicy=$now
         $run.LastFp = $fingerprint
         Stop-CountryCheck
         $run.CountryOkAt = [datetime]::MinValue
@@ -3242,6 +3290,7 @@ function Invoke-Tick {
     if ($now -ge $run.NextHeartbeat) { Write-Heartbeat }
     if ($facts.LockOk -and -not $facts.Paused -and -not $run.LeakJob -and $now -ge $run.LeakDue) { Start-LeakTest }
     Step-LeakTest
+    Update-AppProtection
     Update-Tray
     Update-Ui
     if ($run.DnsJob) { Complete-DnsTask }
@@ -3272,6 +3321,8 @@ $timer.Interval = [TimeSpan]::FromSeconds(1)
 $timer.add_Tick({
     try { $script:fwSnap = $null; $script:inTick = $true; Invoke-Tick }
     catch {
+        $run.Apps.Error=$_.Exception.Message
+        try { Close-AppNetwork 'Сбой проверки' } catch { $run.Apps.Error=$_.Exception.Message }
         $script:fw = $null   # брандмауэр мог перезапуститься
         $message = $_.Exception.Message
         Write-ZaslonLog "Сбой проверки | $message"

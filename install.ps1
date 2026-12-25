@@ -85,7 +85,7 @@ Get-ScheduledTask -TaskName 'Geo Guard' -ErrorAction SilentlyContinue |
 if ($Remove) {
     Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue |
         Unregister-ScheduledTask -Confirm:$false
-    foreach ($group in 'Zaslon Lock', 'Zaslon Country', 'Zaslon Travel', 'Amnezia Internet Lock', 'Geo Guard') {
+    foreach ($group in 'Zaslon Lock', 'Zaslon Country', 'Zaslon Travel', 'Zaslon Apps', 'Amnezia Internet Lock', 'Geo Guard') {
         Get-NetFirewallRule -Group $group -ErrorAction SilentlyContinue | Remove-NetFirewallRule
     }
     try { [void](Sync-HostsFile $false) } catch { "Не удалось убрать строки Заслона из файла hosts: $($_.Exception.Message)" }

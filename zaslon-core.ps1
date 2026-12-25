@@ -93,7 +93,7 @@ function Write-ZaslonConfig([string]$Path,[string]$Expected,$Settings,[string]$B
 
 # Файлы программы: их ставит установщик и обновляет само приложение.
 $AppFiles = @('zaslon.ps1', 'zaslon-core.ps1', 'zaslon-ui.xaml', 'zaslon-flyout.xaml', 'release-key.xml', 'update.ps1', 'CHANGELOG.md',
-    'zaslon-dns.ps1', 'install.ps1', 'install.cmd', 'off.cmd', 'uninstall.cmd')
+    'zaslon-dns.ps1', 'zaslon-apps.ps1', 'install.ps1', 'install.cmd', 'off.cmd', 'uninstall.cmd')
 
 # Отпечаток версии: меняется при любом изменении файлов программы.
 function Get-AppHash([string]$Folder) {
