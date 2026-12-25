@@ -27,7 +27,7 @@ param(
     [string]$UpdateSource = ''                 # откуда брать обновления (по умолчанию из source.txt)
 )
 
-$AppVersion = '3.17.1'
+$AppVersion = '3.17.2'
 
 $ErrorActionPreference = 'Stop'
 if ($SelfTest) { $Mock = $true }
@@ -369,8 +369,15 @@ if ($Off) {
     Remove-AllRules
     @((Get-Fw).Rules | Where-Object { $_.Grouping -in $TravelGroup,$AppGroup }) | ForEach-Object { (Get-Fw).Rules.Remove($_.Name) }
     try { [void](Sync-HostsFile $false) } catch { }
+    $dnsNote = ''
+    $dnsBackup = Join-Path $PSScriptRoot 'dns-restore.json'
+    if (Test-Path -LiteralPath $dnsBackup) {
+        $dns = try { & (Join-Path $PSScriptRoot 'zaslon-dns.ps1') -Action Undo -Restore Saved } catch { @{ Info = $_.Exception.Message } }
+        $dnsNote = if (Test-Path -LiteralPath $dnsBackup) { "`n`nПрежние настройки DNS вернуть не удалось: $($dns.Info) Верните их на вкладке DNS после install.cmd." }
+            else { "`n`nПрежние настройки DNS возвращены. Защищенный DNS можно снова включить на вкладке DNS." }
+    }
     [void][System.Windows.Forms.MessageBox]::Show(
-        "Заслон выключен, все запреты сняты. Интернет работает и без VPN.`n`nВключить снова: install.cmd.", 'Заслон')
+        "Заслон выключен, все запреты сняты. Интернет работает и без VPN.$dnsNote`n`nВключить снова: install.cmd.", 'Заслон')
     return
 }
 
@@ -967,7 +974,9 @@ function Start-LeakTest {
     foreach ($nic in Get-PhysicalNic $run.Net) {
         foreach ($ip in $nic.IPv4 | Where-Object { $_ -notlike '169.254.*' }) {
             $target = @(Get-ProbeTargets 1)[0]
-            if ($target) {
+            # Адаптер без шлюза (Hyper-V, WSL, точка доступа) в интернет не ведет: «сеть недоступна»
+            # с него – не довод против защиты, а «нет ответа» закрыло бы программам сеть.
+            if ($target -and @($nic.Gateway).Count) {
                 $probes += New-LeakProbe 'Tcp' 'интернет (TCP)' $ip $target 443
                 $probes += New-LeakProbe 'Udp' 'интернет (UDP)' $ip $target 53
             }
@@ -1356,7 +1365,7 @@ function Get-StatusView {
     switch ($state) {
         'Protected' {
             $bypassCount = @($run.ActiveBypass).Count
-            $text = if ($bypassCount) { 'Исключения VPN действуют только вне строгого режима.' }
+            $text = if ($bypassCount) { "Мимо VPN идут только разрешенные сайты-исключения (адресов: $bypassCount)." }
                 else { 'Соединение через VPN работает. Правила Windows проверены.' }
             $guard=$run.Apps
             if ($guard.Shared) { $text="Только наблюдение за общими процессами · $($guard.Shared). Подробности в журнале." }
@@ -1368,7 +1377,7 @@ function Get-StatusView {
                     elseif ($guard.Hold) { 'Доступ программ закрыт' } else { 'Проверьте программы' }
                 $view.Text=if ($guard.Error) { $guard.Error } elseif ($guard.Hold) { $guard.Hold }
                     elseif ($guard.Alerts.Count) { $guard.Alerts -join ', ' }
-                    else { "Не найден файл · $($guard.Missing -join ', ')" }
+                    else { "Запущены без правила · $($guard.Missing -join ', ')" }
             }
             if (Test-ClaudeReady) { $view.Primary = @{ Text = 'Открыть Claude'; Action = 'OpenClaude' } }
         }
@@ -1977,7 +1986,10 @@ function Request-NoVpn {
 }
 
 function Request-Pause {
-    Show-Dialog 'Пауза: на сколько?' 'Программам из списка сеть останется закрыта. Остальные смогут работать без VPN до конца паузы.' @(
+    $dnsOn = if ($Mock) { [bool]$demo.DnsOn } else { Test-Path -LiteralPath (Join-Path $PSScriptRoot 'dns-restore.json') }
+    $text = 'Программам из списка сеть останется закрыта. Остальные смогут работать без VPN до конца паузы.'
+    if ($dnsOn) { $text += ' Включен защищенный DNS: страница входа в Wi-Fi гостиницы может не открыться. Тогда сначала верните настройки на вкладке DNS.' }
+    Show-Dialog 'Пауза: на сколько?' $text @(
         @{ Text = '5 минут – войти в Wi-Fi гостиницы'; Do = { Set-Mode 'Paused' 5 } }
         @{ Text = '15 минут'; Primary = $true; Do = { Set-Mode 'Paused' 15 } }
         @{ Text = '1 час'; Do = { Set-Mode 'Paused' 60 } }
@@ -2304,7 +2316,7 @@ function Update-MainPage {
     if ($guard.Error) { Set-Row 'Strict' 'bad' 'Не удалось проверить запреты' $guard.Error }
     elseif ($guard.Alerts.Count) { Set-Row 'Strict' 'bad' 'Сокет вне VPN' ($guard.Alerts -join ', ') }
     elseif (!$Config.CloseApps.Count) { Set-Row 'Strict' 'muted' 'Программы не выбраны' 'Добавьте их в настройках' }
-    elseif ($guard.Missing.Count) { Set-Row 'Strict' 'warn' 'Не все программы под защитой' ("Не найден файл · " + ($guard.Missing -join ', ')) }
+    elseif ($guard.Missing.Count) { Set-Row 'Strict' 'warn' 'Не все программы под защитой' ("Запущены без правила · " + ($guard.Missing -join ', ')) }
     elseif ($guard.Hold) { Set-Row 'Strict' 'warn' 'Программам сеть закрыта' $guard.Hold }
     else {
         $detail = if ($guard.Shared) { "Правил $($guard.Count) · только наблюдение за процессами: $($guard.Shared)" }
@@ -2374,7 +2386,8 @@ function Update-LogPage {
         , @('Дочерние процессы', "Всего $($run.Apps.Children) · только наблюдение $($run.Apps.Shared)")
         , @('Только наблюдение', $(if ($run.Apps.SharedNames) { $run.Apps.SharedNames -join ', ' } else { 'Нет общих процессов' }))
         , @('Сокеты вне VPN', $(if ($run.Apps.Alerts.Count) { $run.Apps.Alerts -join ', ' } else { 'Не обнаружены при опросе' }))
-        , @('Файлы не найдены', $(if ($run.Apps.Missing) { $run.Apps.Missing -join ', ' } else { 'Нет пропусков' }))
+        , @('Запущены без правила', $(if ($run.Apps.Missing) { $run.Apps.Missing -join ', ' } else { 'Нет' }))
+        , @('Не установлены', $(if ($run.Apps.NotInstalled) { $run.Apps.NotInstalled -join ', ' } else { 'Все установлены' }))
         , @('Утечки', "$(switch ($run.LeakProof) { 'Proven' { 'пробы заблокированы' } 'Masked' { 'пробы заблокированы, источник неизвестен' } 'Leak' { 'Ответ вне VPN' } 'Unknown' { $run.LeakStats.Reason } default { 'ожидается проверка' } }) · $(Format-Ago $run.LeakAt)")
         , @('Без VPN правила держат', $(if ($run.LeakProvenAt -ne $never) { Format-Ago $run.LeakProvenAt } else { 'еще не проверено' }))
         , @('Правила сверены', (Format-Ago $run.RulesAt))
@@ -3217,6 +3230,7 @@ function Invoke-Tick {
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $now = Get-Date
     if (-not $run.Day -or $run.Day.Date -ne $now.Date) { $run.Day = New-DayStats $now }
+    if ($run.DnsJob) { Complete-DnsTask }
     if ($run.Mode -eq 'Paused' -and $now -ge $run.PauseUntil) {
         Set-Mode 'Protect'
         Show-Note 'Защита включена снова' 'Пауза закончилась.'
@@ -3236,6 +3250,7 @@ function Invoke-Tick {
         $run.LastFp = $fingerprint
         Stop-CountryCheck
         $run.CountryOkAt = [datetime]::MinValue
+        $run.CountrySince = $now   # 30 секунд на подтверждение страны – с этой минуты, а не с прошлого подтверждения
         $run.NextFull = $now
         $run.NextCountry = $now
         $run.LeakDue = $now.AddSeconds($(if ($Mock) { 0 } else { 2 }))
@@ -3314,13 +3329,15 @@ function Invoke-Tick {
     Update-AppProtection
     Update-Tray
     Update-Ui
-    if ($run.DnsJob) { Complete-DnsTask }
     if ($run.Draft) {
         $country = @($run.CountrySeen | Where-Object { $_ } | Sort-Object -Unique | ForEach-Object { Get-CountryName $_ }) -join ', '
         $ui.SetupVpn.Text = if (!$facts.VpnUp) { 'Подключите AmneziaVPN' } elseif ($country) { "AmneziaVPN · $country" } else { 'AmneziaVPN подключен' }
     }
     Update-DnsWatch $now $changed
     $run.TickMs.Add($watch.Elapsed.TotalMilliseconds)
+    # Перерыв до следующего такта считается без времени работы этого такта (netsh, проверки):
+    # иначе медленный такт приняли бы за сон и закрыли сеть программам.
+    $run.Apps.RuleTicks = [math]::Max([long]$run.Apps.RuleTicks, $watch.Elapsed.Ticks)
     if ($run.TickMs.Count -gt 20) { $run.TickMs.RemoveAt(0) }
 }
 
@@ -3620,7 +3637,8 @@ if ($SelfTest) {
         # в поездке страна не закрывает интернет
         @{ Expect = 'Protected'; Check = { -not $facts.Foreign -and -not (Test-DemoCountryOn) -and $ui.CountryTitle.Text -like '*Россия*' }
             Shot = '19-travel-russia'; Do = { Invoke-UiClick $ui.ModePause } }
-        @{ Expect = 'Protected'; Check = { (Test-Dialog 'Пауза*') -and (Get-DialogButton '5 минут – войти в Wi-Fi гостиницы') }; Do = { Invoke-DialogButton '5 минут – войти в Wi-Fi гостиницы' } }
+        @{ Expect = 'Protected'; Check = { (Test-Dialog 'Пауза*') -and (Get-DialogButton '5 минут – войти в Wi-Fi гостиницы') -and
+                ($ui.OverlayText.Text -like '*вкладке DNS*') -eq [bool]$demo.DnsOn }; Do = { Invoke-DialogButton '5 минут – войти в Wi-Fi гостиницы' } }
         # пауза не снимает блокировку Claude
         @{ Expect = 'Paused'; Check = { @(Get-TravelRules).Count -eq 1 -and ($run.PauseUntil - (Get-Date)).TotalMinutes -le 5 -and -not $facts.Foreign -and $demo.Rules.Count -eq 1 }
             Do = { Set-Mode 'Protect'; $demo.TravelLeak = $true } }

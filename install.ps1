@@ -6,6 +6,7 @@
 #   install.ps1 -Dev        то же, но новые версии берутся из этой папки (для разработчика)
 #   install.ps1 -Ota        вернуть обновления по воздуху (снять режим папки)
 #   install.ps1 -Remove     снять запреты и удалить полностью
+#   install.ps1 -Remove -Force   удалить, даже если прежние настройки DNS вернуть не удалось
 #   install.ps1 -Preview    показать, что будет сделано, ничего не меняя
 
 param(
@@ -13,6 +14,7 @@ param(
     [switch]$Preview,
     [switch]$Dev,
     [switch]$Ota,
+    [switch]$Force,
     [string]$User = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 )
 
@@ -64,21 +66,28 @@ if (-not ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Pri
     if ($Remove) { $arguments += ' -Remove' }
     if ($Dev) { $arguments += ' -Dev' }
     if ($Ota) { $arguments += ' -Ota' }
+    if ($Force) { $arguments += ' -Force' }
     Start-Process $PowerShellExe -Verb RunAs -ArgumentList $arguments
     return
 }
 
-# Не удаляем единственную копию прежних настроек вместе с программой.
-if ($Remove -and (Test-Path -LiteralPath (Join-Path $Target 'dns-restore.json'))) {
-    $dns = & (Join-Path $Target 'zaslon-dns.ps1') -Action Undo -Restore Saved
-    if (!$dns.CanApply -or (Test-Path -LiteralPath (Join-Path $Target 'dns-restore.json'))) {
-        throw "Удаление остановлено. Не удалось восстановить DNS. $($dns.Info)"
-    }
-}
 # Остановить запущенные копии, включая прежнюю «Гео-охрану».
 Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
     Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match '(zaslon|geo-guard)\.ps1' } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+# Не удаляем единственную копию прежних настроек вместе с программой. Заслон к этому
+# моменту остановлен: его проверка DNS не вернет профиль посреди восстановления.
+if ($Remove -and (Test-Path -LiteralPath (Join-Path $Target 'dns-restore.json'))) {
+    $dns = try { & (Join-Path $Target 'zaslon-dns.ps1') -Action Undo -Restore Saved } catch { @{ CanApply = $false; Info = $_.Exception.Message } }
+    if (!$dns.CanApply -or (Test-Path -LiteralPath (Join-Path $Target 'dns-restore.json'))) {
+        if (!$Force) {
+            throw ("Удаление остановлено: не удалось вернуть прежние настройки DNS. $($dns.Info) " +
+                'Верните их в окне Заслона на вкладке DNS («Вернуть настройки») и повторите удаление. ' +
+                'Удалить без восстановления DNS: install.ps1 -Remove -Force (правило DNS останется в Windows).')
+        }
+        "Предупреждение: прежние настройки DNS не восстановлены. $($dns.Info)"
+    }
+}
 Get-ScheduledTask -TaskName 'Geo Guard' -ErrorAction SilentlyContinue |
     Unregister-ScheduledTask -Confirm:$false
 

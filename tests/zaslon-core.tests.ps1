@@ -279,6 +279,13 @@ foreach ($second in 0,29,30,60) {
     Assert-Equal "country deadline $second" $facts.CountryHold ($second -ge 30)
 }
 Assert-Equal 'hold visible' (Get-ShieldState $facts) 'CountryHold'
+$offline = New-Case @{ Online = $false }
+$quiet = @{ Travel = $false; CountryOkAt = [datetime]::MinValue; CountrySince = $now.AddHours(-3) }
+Update-CountryGuard $quiet $offline $cfg ($now.AddSeconds(40))
+Assert-Equal 'no hold without connection' $offline.CountryHold $false
+$offline.Online = $true
+Update-CountryGuard $quiet $offline $cfg ($now.AddSeconds(50))
+Assert-Equal 'deadline restarts when connection returns' $offline.CountryHold $false
 $guard.CountryOkAt = $now.AddSeconds(61)
 Update-CountryGuard $guard $facts $cfg $guard.CountryOkAt
 Assert-Equal 'confirmed allowed' $facts.CountryHold $false

@@ -157,6 +157,10 @@ if (Wait-Heartbeat $newHash $started) {
 Write-UpdateLog 'новая версия не запустилась, возвращаю прежнюю'
 Stop-Zaslon
 Restore-Backup
+# Прежняя версия могла не знать правил программ: тогда их не снял бы ни ее off.cmd, ни удаление.
+if (-not (Select-String -LiteralPath (Join-Path $Target 'zaslon-apps.ps1') -Pattern 'Zaslon Apps' -Quiet -ErrorAction SilentlyContinue)) {
+    Get-NetFirewallRule -Group 'Zaslon Apps' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+}
 $oldHash = Get-AppHash $Target
 $started = Get-Date
 Start-Zaslon

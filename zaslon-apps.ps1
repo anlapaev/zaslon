@@ -312,7 +312,7 @@ function Sync-AppRules([string[]]$Targets,[string]$Sources,$Fw,[object[]]$Existi
 
 function New-AppState {
     @{ Targets=@(); Learned=@{}; Names=''; CheckAt=[datetime]::MinValue; ScanAt=[datetime]::MinValue; RuleTicks=0L
-       Count=0; Children=0; Shared=0; Missing=@(); Alerts=@(); Hold='Проверяю программы'; Error=''; Sources='' }
+       Count=0; Children=0; Shared=0; Missing=@(); NotInstalled=@(); Alerts=@(); Hold='Проверяю программы'; Error=''; Sources='' }
 }
 
 function Update-AppTargets($State,[string[]]$Names,[object[]]$Processes,[datetime]$Now) {
@@ -335,7 +335,9 @@ function Update-AppTargets($State,[string[]]$Names,[object[]]$Processes,[datetim
     foreach ($file in $State.Learned.Keys) { $targets[$file]=$true }
     $State.Targets=@($targets.Keys)
     $known=@(foreach ($id in $State.Targets) { [IO.Path]::GetFileNameWithoutExtension($id) })
-    $State.Missing=@($Names | Where-Object { $_ -notin $known })
+    # Не установлена – просто нечего защищать; «Missing» – только запущенные без правила.
+    $State.NotInstalled=@($Names | Where-Object { $_ -notin $known })
+    $State.Missing=@()
     $State.Children=0
     $State.Shared=0
     $sharedNames=@{}

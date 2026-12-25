@@ -451,6 +451,8 @@ function Update-CountryGuard($Run, $Facts, $Config, [datetime]$Now) {
         $Facts.CountryHold = $false
         return
     }
+    # Без связи страну не проверить, но и программы в сеть не выйдут: срок не идет, решает обрыв.
+    if (!$Facts.Online) { $Run.CountrySince = $Now; $Facts.CountryHold = $false; return }
     if (!$Run.CountrySince) { $Run.CountrySince = $Now }
     if ($Run.CountryOkAt -gt $Run.CountrySince) { $Run.CountrySince = $Run.CountryOkAt }
     $Facts.CountryHold = ($Now - $Run.CountrySince).TotalSeconds -ge 30

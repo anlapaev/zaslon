@@ -50,7 +50,7 @@
     Update-AppTargets $s @('Demo','absent') $children $now
     Assert-Equal 'children seen' $s.Children 2
     Assert-Equal 'shared tools separately' $s.Shared 1
-    Assert-Equal 'missing' ($s.Missing -join ',') 'absent'
+    Assert-Equal 'not installed is not missing' "$($s.NotInstalled -join ',')|$($s.Missing.Count)" 'absent|0'
     Assert-Equal 'helper targeted' ($s.Targets -contains 'C:\Apps\Helper.exe') $true
     Assert-Equal 'shared tool unaffected' ($s.Targets -contains 'C:\Windows\pwsh.exe') $false
     Initialize-AppReader
