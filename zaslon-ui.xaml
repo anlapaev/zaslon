@@ -344,6 +344,7 @@
           <StackPanel Orientation="Horizontal" Margin="18,10,18,0">
             <Button x:Name="TabMain" Style="{StaticResource Tab}" Content="Главная"/>
             <Button x:Name="TabLog" Style="{StaticResource Tab}" Content="Журнал"/>
+            <Button x:Name="TabDns" Style="{StaticResource Tab}" Content="DNS" ToolTip="Защищенный DNS"/>
             <Button x:Name="TabSettings" Style="{StaticResource Tab}" Content="Настройки"/>
           </StackPanel>
         </StackPanel>
@@ -547,6 +548,46 @@
           <TextBlock x:Name="LogDiskText" Style="{StaticResource Hint}" Margin="2,10,2,0"/>
           <Button x:Name="OpenLogButton" Style="{StaticResource Btn}" Content="Открыть журнал на диске" Margin="0,10,0,0"
                   HorizontalAlignment="Left"/>
+        </StackPanel>
+      </ScrollViewer>
+
+      <!-- Защищенный DNS -->
+      <ScrollViewer x:Name="PageDns" Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="18,6,12,18" Visibility="Collapsed">
+        <StackPanel Margin="0,0,6,0">
+          <TextBlock Foreground="{DynamicResource Text}" Text="Защищенный DNS" FontSize="19" FontWeight="SemiBold" Margin="2,12,0,5"/>
+          <TextBlock Style="{StaticResource Hint}" Margin="2,0,2,16" Text="Этот профиль шифрует запросы Windows к серверам DNS и запрещает переход на открытый DNS при сбое."/>
+          <Border Style="{StaticResource Panel}" Padding="14,13">
+            <StackPanel>
+              <StackPanel Orientation="Horizontal">
+                <Path Style="{StaticResource Ico}" Data="{StaticResource IcoGlobe}" Stroke="{DynamicResource Accent}" Margin="0,0,9,0"/>
+                <TextBlock Foreground="{DynamicResource Text}" x:Name="DnsTitle" Text="Проверка настроек" FontWeight="SemiBold" FontSize="14"/>
+              </StackPanel>
+              <TextBlock x:Name="DnsInfo" Style="{StaticResource Hint}" Margin="0,7,0,0" AutomationProperties.LiveSetting="Polite"/>
+              <WrapPanel Margin="0,13,0,-5">
+                <Button x:Name="DnsApply" Content="Настроить автоматически" Style="{StaticResource BtnPrimary}" Margin="0,0,8,5"/>
+                <Button x:Name="DnsCheck" Content="Проверить" Style="{StaticResource Btn}" Margin="0,0,0,5"/>
+              </WrapPanel>
+            </StackPanel>
+          </Border>
+          <TextBlock Text="Серверы DNS через HTTPS" Style="{StaticResource Header}"/>
+          <Border Style="{StaticResource Panel}" Padding="14,1">
+            <Grid>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="100"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+              <Grid.RowDefinitions><RowDefinition Height="42"/><RowDefinition Height="42"/><RowDefinition Height="42"/></Grid.RowDefinitions>
+              <TextBlock Foreground="{DynamicResource Text}" Grid.Row="0" VerticalAlignment="Center" Text="Google"/>
+              <TextBlock Foreground="{DynamicResource Text}" Grid.Row="0" Grid.Column="1" VerticalAlignment="Center" Text="8.8.4.4"/>
+              <TextBlock Grid.Row="0" Grid.Column="2" VerticalAlignment="Center" x:Name="DnsServer0" Style="{StaticResource Hint}" Text="Нет данных"/>
+              <TextBlock Foreground="{DynamicResource Text}" Grid.Row="1" VerticalAlignment="Center" Text="Cloudflare"/>
+              <TextBlock Foreground="{DynamicResource Text}" Grid.Row="1" Grid.Column="1" VerticalAlignment="Center" Text="1.0.0.1"/>
+              <TextBlock Grid.Row="1" Grid.Column="2" VerticalAlignment="Center" x:Name="DnsServer1" Style="{StaticResource Hint}" Text="Нет данных"/>
+              <TextBlock Foreground="{DynamicResource Text}" Grid.Row="2" VerticalAlignment="Center" Text="Google"/>
+              <TextBlock Foreground="{DynamicResource Text}" Grid.Row="2" Grid.Column="1" VerticalAlignment="Center" Text="8.8.8.8"/>
+              <TextBlock Grid.Row="2" Grid.Column="2" VerticalAlignment="Center" x:Name="DnsServer2" Style="{StaticResource Hint}" Text="Нет данных"/>
+            </Grid>
+          </Border>
+          <TextBlock Text="Восстановление" Style="{StaticResource Header}"/>
+          <TextBlock x:Name="DnsBackup" Style="{StaticResource Hint}" Margin="2,0,2,6"/>
+          <Button x:Name="DnsUndo" Content="Вернуть прежние настройки" Style="{StaticResource BtnLink}" HorizontalAlignment="Left" Margin="-6,0,0,0"/>
         </StackPanel>
       </ScrollViewer>
 

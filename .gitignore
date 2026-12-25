@@ -2,6 +2,8 @@
 incoming/
 backup/
 state.json
+dns-restore.json
+dns-restore.json.*.tmp
 servers.txt
 heartbeat.txt
 source.txt

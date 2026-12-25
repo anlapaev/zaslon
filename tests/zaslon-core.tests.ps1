@@ -345,5 +345,6 @@ Assert-Equal 'respect disabled switch' $facts.CountryHold $false
     Assert-Equal 'empty scan revokes permission while VPN stays up' (Test-Blocked '198.51.100.88' $ranges) $true
     Assert-Equal 'empty scan keeps firewall healthy' $facts.LockOk $true
 }
+. (Join-Path $PSScriptRoot 'zaslon-dns.tests.ps1')
 "checks: $script:total, failed: $script:failed"
 if ($script:failed) { exit 1 }

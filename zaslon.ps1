@@ -27,7 +27,7 @@ param(
     [string]$UpdateSource = ''                 # откуда брать обновления (по умолчанию из source.txt)
 )
 
-$AppVersion = '3.13'
+$AppVersion = '3.14'
 
 $ErrorActionPreference = 'Stop'
 if ($SelfTest) { $Mock = $true }
@@ -1581,9 +1581,78 @@ function Set-Row([string]$Name, [string]$Tone, [string]$Title, [string]$Detail, 
 }
 
 # --- вкладки ------------------------------------------------------------------
+# Проверка DNS выполняется отдельно от секундного цикла защиты.
+function Show-DnsResult($Result) {
+    $ui.DnsTitle.Text = $Result.Title
+    $ui.DnsInfo.Text = $Result.Info
+    $ui.DnsCheck.IsEnabled = $true
+    $ui.DnsApply.IsEnabled = [bool]$Result.CanApply
+    $ui.DnsApply.Visibility = Get-Visibility ([bool]$Result.CanApply)
+    $ui.DnsCheck.Style = $window.FindResource($(if ($Result.CanApply) { 'Btn' } else { 'BtnPrimary' }))
+    $ui.DnsUndo.Visibility = Get-Visibility ([bool]$Result.Restore)
+    $ui.DnsUndo.IsEnabled = [bool]$Result.Restore
+    $ui.DnsUndo.Tag = $Result.Restore
+    $ui.DnsBackup.Text = switch ($Result.Restore) {
+        'Legacy' { 'Заслон распознал настройки прежних скриптов. Можно вернуть параметры, которые действовали до их запуска.' }
+        'Saved' { 'Исходные параметры Windows сохранены на этом компьютере.' }
+        default { if ($Result.CanApply) { 'Перед настройкой Заслон сохранит параметры DNS этого компьютера.' } else { 'Нет сохраненных настроек для восстановления.' } }
+    }
+    for ($i = 0; $i -lt 3; $i++) {
+        $ui["DnsServer$i"].Text = if ($Result.Servers) { $Result.Servers[$i] } else { 'Нет данных' }
+    }
+}
+
+function Start-DnsTask([string]$Action) {
+    if ($run.DnsJob) { return }
+    if ($Action -in 'Apply','Check' -and ($run.Mode -ne 'Protect' -or -not $facts.VpnUp -or -not $facts.LockOk -or $facts.Foreign -or $facts.CountryHold)) {
+        $ui.DnsTitle.Text = 'Проверьте подключение'
+        $ui.DnsInfo.Text = 'Подключите AmneziaVPN и дождитесь подтверждения защиты на главной вкладке.'
+        foreach ($i in 0..2) { $ui["DnsServer$i"].Text = 'Нет данных' }
+        return
+    }
+    if ($Mock) {
+        if ($Action -eq 'Apply') { $demo.DnsOn = $true }
+        if ($Action -eq 'Undo') { $demo.DnsOn = $false }
+        if ($demo.DnsOn) {
+            Show-DnsResult @{ Title='DNS через HTTPS включен'; Info='Все три сервера ответили через AmneziaVPN. Windows определила адреса сайтов.'; Restore='Saved'; Servers=@('Доступен') * 3 }
+        } else {
+            Show-DnsResult @{ Title='DNS не настроен'; Info='Подключите AmneziaVPN и запустите настройку.'; CanApply=$true }
+        }
+        return
+    }
+    $shell = [powershell]::Create()
+    try {
+        $null = $shell.AddCommand((Join-Path $PSScriptRoot 'zaslon-dns.ps1')).AddParameter('Action',$Action).AddParameter('Adapter',$Config.VpnAdapter)
+        if ($Action -eq 'Undo') { $null = $shell.AddParameter('Restore',$ui.DnsUndo.Tag) }
+        $run.DnsJob = @{ Shell=$shell; Async=$shell.BeginInvoke(); Action=$Action }
+    } catch { $shell.Dispose(); throw }
+    $ui.DnsApply.IsEnabled = $ui.DnsCheck.IsEnabled = $ui.DnsUndo.IsEnabled = $false
+    $ui.DnsTitle.Text = switch ($Action) {
+        'Apply' { 'Настройка DNS' }
+        'Undo' { 'Восстановление DNS' }
+        'Check' { 'Проверка серверов' }
+        default { 'Чтение настроек Windows' }
+    }
+    $ui.DnsInfo.Text = 'Подождите несколько секунд. Защита продолжает работать.'
+    foreach ($i in 0..2) { $ui["DnsServer$i"].Text = 'Нет данных' }
+}
+
+function Complete-DnsTask {
+    $job = $run.DnsJob
+    if (-not $job -or -not $job.Async.IsCompleted) { return }
+    try {
+        $results = @($job.Shell.EndInvoke($job.Async))
+        if ($results.Count -ne 1 -or !$results[0].Title) { throw 'Не удалось получить результат проверки DNS.' }
+        Show-DnsResult $results[0]
+        if ($job.Action -ne 'Inspect') { Write-ZaslonLog "DNS | $($results[0].Title)" }
+    } catch {
+        Show-DnsResult @{ Title='Ошибка DNS'; Info=$_.Exception.Message }
+    } finally { $job.Shell.Dispose(); $run.DnsJob = $null }
+}
+
 function Set-Tab([string]$Name) {
     $run.Tab = $Name
-    foreach ($tab in 'Main', 'Log', 'Settings') {
+    foreach ($tab in 'Main', 'Log', 'Dns', 'Settings') {
         $on = $tab -eq $Name
         $ui["Page$tab"].Visibility = Get-Visibility $on
         $ui["Tab$tab"].BorderBrush = if ($on) { $window.Resources['Text'] } else { [System.Windows.Media.Brushes]::Transparent }
@@ -1592,6 +1661,7 @@ function Set-Tab([string]$Name) {
     $ui.HeroCard.Visibility = Get-Visibility ($Name -eq 'Main')
     if ($Name -eq 'Log') { $run.EventsChanged = $true }
     if ($Name -eq 'Settings') { Sync-Settings }
+    if ($Name -eq 'Dns') { Start-DnsTask 'Inspect' }
     Update-Ui
 }
 
@@ -2479,6 +2549,7 @@ function Step-Ota {
 }
 
 function Start-Update {
+    if ($run.DnsJob) { Show-Note 'Обновление' 'Дождитесь завершения работы с DNS.'; return }
     $update = $run.Update
     if (-not $update) { return }
     if ($run.OtaMode) {
@@ -2525,6 +2596,20 @@ $ui.Overlay.add_MouseLeftButtonDown({ param($s, $e) if ($e.OriginalSource -eq $u
 $ui.OverlayFilter.add_TextChanged({ if ($run.DialogOptions) { Update-DialogOptions } })
 $ui.TabMain.add_Click({ Invoke-Safe { Set-Tab 'Main' } })
 $ui.TabLog.add_Click({ Invoke-Safe { Set-Tab 'Log' } })
+$ui.TabDns.add_Click({ Invoke-Safe { Set-Tab 'Dns' } })
+$ui.DnsCheck.add_Click({ Invoke-Safe { Start-DnsTask 'Check' } })
+$ui.DnsApply.add_Click({ Invoke-Safe {
+    Show-Dialog 'Настроить защищенный DNS?' 'Заслон сохранит текущие параметры и настроит Google и Cloudflare для всей Windows. Если проверка не пройдет, Заслон вернет прежние параметры.' @(
+        @{ Text='Настроить DNS'; Do={ Start-DnsTask 'Apply' } }
+        @{ Text='Отмена'; Primary=$true; Do={} })
+} })
+$ui.DnsUndo.add_Click({ Invoke-Safe {
+    $detail = if ($ui.DnsUndo.Tag -eq 'Legacy') { 'Заслон удалит правило прежних скриптов и отключит автоматический переход на HTTPS для трех серверов.' }
+        else { 'Заслон отменит свои изменения и вернет сохраненные параметры DNS.' }
+    Show-Dialog 'Вернуть прежние настройки?' "$detail Часть сайтов может перестать открываться. Шифрование запросов больше не гарантировано." @(
+        @{ Text='Вернуть настройки'; Do={ Start-DnsTask 'Undo' } }
+        @{ Text='Отмена'; Primary=$true; Do={} })
+} })
 $ui.TabSettings.add_Click({ Invoke-Safe { Set-Tab 'Settings' } })
 $ui.HeroPrimary.add_Click({ param($s) $spec = $s.Tag; Invoke-Safe { Invoke-HeroAction $spec.Action $spec.Code } })
 $ui.HeroSecondary.add_Click({ param($s) $spec = $s.Tag; Invoke-Safe { Invoke-HeroAction $spec.Action $spec.Code } })
@@ -2868,6 +2953,7 @@ function Invoke-Tick {
     Step-LeakTest
     Update-Tray
     Update-Ui
+    if ($run.DnsJob) { Complete-DnsTask }
     $run.TickMs.Add($watch.Elapsed.TotalMilliseconds)
     if ($run.TickMs.Count -gt 20) { $run.TickMs.RemoveAt(0) }
 }
@@ -3179,7 +3265,12 @@ if ($SelfTest) {
         @{ Expect = 'Protected'; Do = { $demo.Country = ''; $run.CountryOkAt = $run.CountrySince = (Get-Date).AddSeconds(-31) } }
         @{ Expect = 'CountryHold'; Check = { $launchGuard.Block -and $launchGuard.Names -contains 'codex' -and $facts.LockOk }
             Do = { $demo.Country = 'KZ' } }
-        @{ Expect = 'Protected'; Check = { !$launchGuard.Block -and $demo.Rules.Count -eq 5 }; Do = { Stop-App } }
+        @{ Expect = 'Protected'; Check = { !$launchGuard.Block -and $demo.Rules.Count -eq 5 }; Do = { Invoke-UiClick $ui.TabDns } }
+        @{ Expect = 'Protected'; Check = { $ui.PageDns.IsVisible -and $ui.DnsApply.IsEnabled -and !$ui.DnsUndo.IsEnabled }; Shot='21-dns'; Do={ Invoke-UiClick $ui.DnsApply } }
+        @{ Expect = 'Protected'; Check = { Test-Dialog 'Настроить защищенный DNS?' }; Do={ Invoke-DialogButton 'Настроить DNS'; Invoke-UiClick $ui.DnsCheck } }
+        @{ Expect = 'Protected'; Check = { $ui.DnsUndo.IsEnabled -and !$ui.DnsApply.IsEnabled -and $ui.DnsServer1.Text -eq 'Доступен' }; Shot='22-dns-ok'; Do={ Invoke-UiClick $ui.DnsUndo } }
+        @{ Expect = 'Protected'; Check = { Test-Dialog 'Вернуть прежние настройки?' }; Shot='23-dns-undo'; Do={ Invoke-DialogButton 'Отмена'; Invoke-UiClick $ui.DnsUndo; Invoke-DialogButton 'Вернуть настройки' } }
+        @{ Expect = 'Protected'; Check = { $ui.DnsApply.IsEnabled -and !$ui.DnsUndo.IsEnabled -and !$demo.DnsOn }; Do={ Stop-App } }
     )
     $smoke = New-Object System.Windows.Threading.DispatcherTimer
     $smoke.Interval = [TimeSpan]::FromMilliseconds(2200)
@@ -3215,6 +3306,7 @@ try {
 }
 finally {
     $timer.Stop()
+    if ($run.DnsJob) { try { $null = $run.DnsJob.Shell.EndInvoke($run.DnsJob.Async) } finally { $run.DnsJob.Shell.Dispose() } }
     $launchGuard.Stop = $true
     Stop-CountryCheck
     Stop-LeakTest

@@ -68,6 +68,13 @@ if (-not ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Pri
     return
 }
 
+# Не удаляем единственную копию прежних настроек вместе с программой.
+if ($Remove -and (Test-Path -LiteralPath (Join-Path $Target 'dns-restore.json'))) {
+    $dns = & (Join-Path $Target 'zaslon-dns.ps1') -Action Undo -Restore Saved
+    if (!$dns.CanApply -or (Test-Path -LiteralPath (Join-Path $Target 'dns-restore.json'))) {
+        throw "Удаление остановлено. Не удалось восстановить DNS. $($dns.Info)"
+    }
+}
 # Остановить запущенные копии, включая прежнюю «Гео-охрану».
 Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
     Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match '(zaslon|geo-guard)\.ps1' } |
