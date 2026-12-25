@@ -102,6 +102,42 @@
     Assert-Equal 'recover' $store.Data.Count 4
     Sync-AppRules @() '*' $firewall @($store.Data.Values) $state
     Assert-Equal 'empty list' $store.Data.Count 0
+
+    # Фоновая сверка политики: такт не ждет, старые правила живут до подтверждения новых.
+    function Wait-AppJob($s,$key) { $limit=(Get-Date).AddSeconds(10); while ($s.Jobs[$key] -and !$s.Jobs[$key].Async.IsCompleted -and (Get-Date) -lt $limit) { Start-Sleep -Milliseconds 50 } }
+    function Set-PolicyAnswer($s,[string[]]$names) { $s.PolicyReader=[scriptblock]::Create('param($g) ' + (($names | ForEach-Object { "'$_'" }) -join ',')) }
+    $bg=New-AppState
+    $bg.Async=$true
+    function Sync-Background($filter) { Sync-AppRules $pair $filter $firewall @($store.Data.Values) $bg }
+    Set-PolicyAnswer $bg @()
+    Sync-Background '*'
+    Assert-Equal 'background: rules added at once' $store.Data.Count 4
+    Assert-Equal 'background: check started, not awaited' ([bool]$bg.Jobs['policy']) $true
+    Wait-AppJob $bg 'policy'
+    Assert-Equal 'background: missing policy fails' (Test-Throws { Sync-Background '*' }) $true
+    Set-PolicyAnswer $bg @($store.Data.Keys)
+    Sync-Background '*'
+    Wait-AppJob $bg 'policy'
+    Sync-Background '*'
+    Assert-Equal 'background: confirmed' $bg.Verified $true
+    Set-PolicyAnswer $bg @()
+    Sync-Background $source
+    Assert-Equal 'background: old rules kept until confirmed' $store.Data.Count 8
+    Wait-AppJob $bg 'policy'
+    Set-PolicyAnswer $bg @($store.Data.Keys)
+    Assert-Equal 'background: unconfirmed new rules fail, old stay' "$(Test-Throws { Sync-Background $source })|$($store.Data.Count)" 'True|8'
+    Sync-Background $source
+    Wait-AppJob $bg 'policy'
+    Sync-Background $source
+    Assert-Equal 'background: old removed after confirmation' $store.Data.Count 4
+    $scan=New-AppState
+    $scan.Async=$true
+    $ProtectedApps='^(explorer)$'; $NeverClose='amnezia'
+    Update-AppTargets $scan @('Demo') @() $now
+    Assert-Equal 'background scan: not awaited' "$([bool]$scan.Jobs['scan'])|$(@($scan.Installed | Where-Object { $_ }).Count)" 'True|0'
+    Wait-AppJob $scan 'scan'
+    Update-AppTargets $scan @('Demo') @() $now
+    Assert-Equal 'background scan: result applied' (@($scan.Installed) -contains 'C:\Apps\Demo.exe') $true
     Assert-Equal 'no UDP proof without socket' (Test-UdpDrop @{Type='Udp';Outcome='Silent'}) $false
     Assert-Equal 'answered is never denied' (Test-UdpDrop @{Type='Udp';Outcome='Answered';Client=$true}) $false
 }

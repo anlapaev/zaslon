@@ -257,6 +257,35 @@ function Get-InstalledAppTargets([string[]]$Names) {
 }
 
 # Сначала проверяем новую пару запретов и только после этого снимаем прежнюю.
+# Медленные вызовы Windows – в фоновом потоке: чтение действующей политики занимает около 3 с,
+# обход папок приложений – около 0,7 с, а такт окна идет раз в секунду. Такт только забирает готовое.
+function Start-AppBackground($State,[string]$Key,[scriptblock]$Script,[object[]]$Arguments) {
+    if ($State.Jobs[$Key]) { return }
+    $shell=[powershell]::Create().AddScript($Script)
+    foreach ($argument in $Arguments) { [void]$shell.AddArgument($argument) }
+    $State.Jobs[$Key]=@{ Shell=$shell; Async=$shell.BeginInvoke() }
+}
+
+# Готовый результат фонового вызова или $null, если он еще идет (или не запускался).
+function Receive-AppBackground($State,[string]$Key) {
+    $job=$State.Jobs[$Key]
+    if (!$job -or !$job.Async.IsCompleted) { return $null }
+    $State.Jobs.Remove($Key)
+    $result=@{ Items=@(); Error='' }
+    try {
+        $result.Items=@($job.Shell.EndInvoke($job.Async) | ForEach-Object { "$_" })
+        if ($job.Shell.Streams.Error.Count) { $result.Error="$($job.Shell.Streams.Error[0])" }
+    } catch { $result.Error=$_.Exception.Message }
+    finally { $job.Shell.Dispose() }
+    $result
+}
+
+$AppPolicyReader={
+    param($Group)
+    @(Get-NetFirewallRule -PolicyStore ActiveStore -Group $Group -ErrorAction Stop |
+        Where-Object { $_.Enabled -eq 'True' -and $_.Action -eq 'Block' -and $_.PrimaryStatus -eq 'OK' } | ForEach-Object { $_.DisplayName })
+}
+
 function Sync-AppRules([string[]]$Targets,[string]$Sources,$Fw,[object[]]$Existing,$State,[string]$Group=$AppGroup) {
     $wanted=@{}
     foreach ($id in $Targets) {
@@ -273,6 +302,21 @@ function Sync-AppRules([string[]]$Targets,[string]$Sources,$Fw,[object[]]$Existi
             $wanted.Remove($key)
         } else { $remove+=$item.Name }
     }
+    # Фоновая сверка: итог прошлой проверки действующей политики, если он готов.
+    $async=[bool]$State.Async
+    if ($async) {
+        $done=Receive-AppBackground $State 'policy'
+        if ($done) {
+            if ($done.Error) { $State.Verified=$false; throw "Не удалось прочитать действующую политику Windows: $($done.Error)" }
+            $active=@{}
+            foreach ($name in $done.Items) { $active[$name]=$true }
+            foreach ($name in @($State.PolicyNames)) {
+                if ($keep[$name] -and !$active[$name]) { $State.Verified=$false; throw 'Правило программ отсутствует в действующей политике Windows.' }
+            }
+            $State.Verified=!$State.PolicyStale
+            $State.CheckAt=if ($State.PolicyStale) { Get-Date } else { (Get-Date).AddSeconds(20) }
+        }
+    }
     $work=0L
     if ($wanted.Count -or $remove.Count) { Initialize-AppReader }
     foreach ($spec in $wanted.Values) {
@@ -285,8 +329,16 @@ function Sync-AppRules([string[]]$Targets,[string]$Sources,$Fw,[object[]]$Existi
         }
         $keep[$new.Name]=$true
         $work+=[Zaslon.AppReader]::RuleWriteTicks($started)
+        if ($async) { $State.Verified=$false; if ($State.Jobs['policy']) { $State.PolicyStale=$true } }
     }
-    if ($keep.Count -and ($wanted.Count -or $remove.Count -or (Get-Date) -ge $State.CheckAt)) {
+    if ($async -and $keep.Count -and ($wanted.Count -or $remove.Count -or (Get-Date) -ge $State.CheckAt)) {
+        if (!$State.Jobs['policy']) {
+            $State.PolicyNames=@($keep.Keys)
+            $State.PolicyStale=$false
+            Start-AppBackground $State 'policy' $State.PolicyReader @($Group)
+        }
+    }
+    elseif (!$async -and $keep.Count -and ($wanted.Count -or $remove.Count -or (Get-Date) -ge $State.CheckAt)) {
         $active=@{}
         foreach ($rule in Get-NetFirewallRule -PolicyStore ActiveStore -Group $Group -ErrorAction Stop) {
             if ($rule.Enabled -eq 'True' -and $rule.Action -eq 'Block' -and $rule.PrimaryStatus -eq 'OK') {
@@ -300,6 +352,9 @@ function Sync-AppRules([string[]]$Targets,[string]$Sources,$Fw,[object[]]$Existi
     }
     foreach ($name in $remove) {
         if ($keep[$name]) { throw 'Повторяется имя правила программ.' }
+        # Старые правила снимаются, только когда Windows подтвердила новые: до этого действуют
+        # и те и другие, а запрет сильнее разрешения – программы без сети, но не без защиты.
+        if ($async -and $keep.Count -and !$State.Verified) { continue }
         $started=[Zaslon.AppReader]::AwakeTicks()
         $Fw.Rules.Remove($name)
         $work+=[Zaslon.AppReader]::RuleWriteTicks($started)
@@ -312,17 +367,33 @@ function Sync-AppRules([string[]]$Targets,[string]$Sources,$Fw,[object[]]$Existi
 
 function New-AppState {
     @{ Targets=@(); Learned=@{}; Names=''; CheckAt=[datetime]::MinValue; ScanAt=[datetime]::MinValue; RuleTicks=0L
+       Async=$false; Jobs=@{}; Verified=$false; PolicyStale=$false; PolicyNames=@(); PolicyReader=$AppPolicyReader; ScanKey=''
        Count=0; Children=0; Shared=0; Missing=@(); NotInstalled=@(); Alerts=@(); Hold='Проверяю программы'; Error=''; Sources='' }
 }
 
 function Update-AppTargets($State,[string[]]$Names,[object[]]$Processes,[datetime]$Now) {
     $key=$Names -join '|'
     if ($key -ne $State.Names -or $Now -ge $State.ScanAt) {
-        $State.Installed=@(Get-InstalledAppTargets $Names)
-        $State.Names=$key
-        $State.ScanAt=$Now.AddSeconds(45)
-        foreach ($file in @($State.Learned.Keys)) {
-            if ([IO.Path]::GetFileNameWithoutExtension($file) -notin $Names -or ![IO.File]::Exists($file)) { $State.Learned.Remove($file) }
+        $installed=$null
+        if ($State.Async) {
+            # Обход папок – в фоне; до результата действует прежний список.
+            $done=Receive-AppBackground $State 'scan'
+            if ($done -and $done.Error) { $State.ScanAt=$Now.AddSeconds(45) }
+            elseif ($done -and $State.ScanKey -eq $key) { $installed=$done.Items }
+            elseif (!$State.Jobs['scan']) {
+                $State.ScanKey=$key
+                $reader=[scriptblock]::Create("param(`$Names,`$ProtectedApps,`$NeverClose)`nfunction Get-InstalledAppTargets {`n$(${function:Get-InstalledAppTargets})`n}`nGet-InstalledAppTargets `$Names")
+                Start-AppBackground $State 'scan' $reader @($Names, $ProtectedApps, $NeverClose)
+            }
+        }
+        else { $installed=@(Get-InstalledAppTargets $Names) }
+        if ($null -ne $installed) {
+            $State.Installed=@($installed)
+            $State.Names=$key
+            $State.ScanAt=$Now.AddSeconds(45)
+            foreach ($file in @($State.Learned.Keys)) {
+                if ([IO.Path]::GetFileNameWithoutExtension($file) -notin $Names -or ![IO.File]::Exists($file)) { $State.Learned.Remove($file) }
+            }
         }
     }
     $targets=@{}
