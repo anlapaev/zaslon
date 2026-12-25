@@ -1,18 +1,20 @@
 {
-    "version":  "3.11",
-    "ref":  "v3.11",
+    "version":  "3.17.2",
+    "ref":  "v3.17.2",
     "files":  {
-                  "CHANGELOG.md":  "d8f1dedcb92475601a71c40ad260b4613c7393c2ff34263e9d8216334084f7d3",
-                  "config.json":  "4dd030d0f8bace4aecde767b8111358a496af250df51f4063d499689f21c10cf",
+                  "CHANGELOG.md":  "3d36fda3e491a751a340b2b02830f09951d7db93974eed0794abca1756d53999",
+                  "config.json":  "53effeedf0aaca1d5a5150559e17523a7ffa4ae3d85fc67d53e9751ad7d34741",
                   "install.cmd":  "2b774d3ca5ca30e2222a565c03a2b9fbeb9a1735faf49357ed224b264e9a05aa",
-                  "install.ps1":  "43fbc7c4ba4df7a7fdfa00eb76029b65f5d0a1d32df234574ca93a8e712fe4da",
+                  "install.ps1":  "10f4e40e3982210fb792cf483a0deb670767f52387c48211b67c3dacd2cb7d08",
                   "off.cmd":  "21824de99bc8279c39be6c4407e8b7ba396ec636efa1c8b4f190e5606379d6c8",
                   "release-key.xml":  "e103feab9701bb19390d04a3102d880299691b8460109692fa39120373f1ced2",
                   "uninstall.cmd":  "f3523d59115bb1b281439243372ae906b506a18b731e09d654c98d298cac8d83",
-                  "update.ps1":  "e4d5929337e220957f5efd3bf700d1d696a23a68dd164c40d092ec7454f42905",
-                  "zaslon.ps1":  "37e8a0539c2e06fe43107d7da258ed203e25155b7e0952a6b375643264e21feb",
-                  "zaslon-core.ps1":  "9791dce578601beeac7b7beddf8b36552ac4acdac8f0baa3f88638a1a00f21fd",
+                  "update.ps1":  "d12382e58e18f473ae60b650f823c31b8934cf56f8700c93b636fffbc346a5bf",
+                  "zaslon.ps1":  "88d1eb580ee9254d5813d79efe8bd6f5d34dd9a42169666b5c2397f0723ec096",
+                  "zaslon-apps.ps1":  "1ff71ea92e4608a0de7eccc337e44a040a91439c4ff4c0df5aeb439f557acd60",
+                  "zaslon-core.ps1":  "f6eba423105f48cd972af9937d2a44bc0bb4fdaab097779546fd8d4c8b2bba3c",
+                  "zaslon-dns.ps1":  "f3b43a3c8723cee2b3e9e0a2ae53722b708f7097bb4d807fa659043c964adafe",
                   "zaslon-flyout.xaml":  "7f36b17fb28cf88051552f26c0b3db8194bb2d569412a638cc550fd93fa770b5",
-                  "zaslon-ui.xaml":  "32612b0fb1fde61826c53cadea01a220cb9454e5037c8d3af395dc36cc7ca8eb"
+                  "zaslon-ui.xaml":  "6b9da82636a20f9d56d771eec8907a085056413d6daead70a892a7a35db3ed7e"
               }
 }
