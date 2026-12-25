@@ -86,6 +86,14 @@ function Test-AppRule($Rule,[string]$Id,[int]$Direction,[string]$Sources) {
     $Rule.LocalAddresses -eq $Sources
 }
 
+# Учитываем только подтвержденные изменения правил. Остальная пауза ограничена шестью секундами.
+function Test-TickGap($Last,[datetime]$Now,[long]$RuleTicks) {
+    if (!$Last) { return $false }
+    $elapsed=($Now-$Last).Ticks
+    $elapsed -lt 0 -or $RuleTicks -gt ($elapsed+[TimeSpan]::TicksPerMillisecond*50) -or
+        ($elapsed-$RuleTicks) -gt 6*[TimeSpan]::TicksPerSecond
+}
+
 # Снимки процессов и таблиц владельцев сокетов. Командные строки и содержимое пакетов не читаем.
 function Initialize-AppReader {
     if ('Zaslon.AppReader' -as [type]) { return }
@@ -103,6 +111,17 @@ namespace Zaslon {
     public bool Child;
  }
  public static class AppReader {
+    // Счетчик останавливается во сне. Долгий вызов или сбой часов не вычитаем из паузы.
+    [DllImport("kernel32.dll")]
+    static extern bool QueryUnbiasedInterruptTime(out long ticks);
+    public static long AwakeTicks() {
+        long ticks;
+        return QueryUnbiasedInterruptTime(out ticks) ? ticks : 0;
+    }
+    public static long RuleWriteTicks(long start) {
+        long dt=AwakeTicks()-start;
+        return start>0 && dt>0 && dt<TimeSpan.TicksPerSecond ? dt : 0;
+    }
     const string IP="iphlpapi.dll";
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32),DllImport(IP)]
     static extern int GetExtendedTcpTable(byte[] b,ref int size,bool sort,int af,int kind,int reserved);
@@ -254,7 +273,10 @@ function Sync-AppRules([string[]]$Targets,[string]$Sources,$Fw,[object[]]$Existi
             $wanted.Remove($key)
         } else { $remove+=$item.Name }
     }
+    $work=0L
+    if ($wanted.Count -or $remove.Count) { Initialize-AppReader }
     foreach ($spec in $wanted.Values) {
+        $started=[Zaslon.AppReader]::AwakeTicks()
         $new=New-AppRule $spec.Id $Sources $spec.Direction $Group
         $Fw.Rules.Add($new)
         $saved=$Fw.Rules.Item($new.Name)
@@ -262,6 +284,7 @@ function Sync-AppRules([string[]]$Targets,[string]$Sources,$Fw,[object[]]$Existi
             throw 'Windows не подтвердила параметры запрета.'
         }
         $keep[$new.Name]=$true
+        $work+=[Zaslon.AppReader]::RuleWriteTicks($started)
     }
     if ($keep.Count -and ($wanted.Count -or $remove.Count -or (Get-Date) -ge $State.CheckAt)) {
         $active=@{}
@@ -277,15 +300,18 @@ function Sync-AppRules([string[]]$Targets,[string]$Sources,$Fw,[object[]]$Existi
     }
     foreach ($name in $remove) {
         if ($keep[$name]) { throw 'Повторяется имя правила программ.' }
+        $started=[Zaslon.AppReader]::AwakeTicks()
         $Fw.Rules.Remove($name)
+        $work+=[Zaslon.AppReader]::RuleWriteTicks($started)
     }
     $State.Count=$keep.Count
     $State.Sources=$Sources
     $State.Changed=$wanted.Count
+    $State.RuleTicks+=$work
 }
 
 function New-AppState {
-    @{ Targets=@(); Learned=@{}; Names=''; CheckAt=[datetime]::MinValue; ScanAt=[datetime]::MinValue
+    @{ Targets=@(); Learned=@{}; Names=''; CheckAt=[datetime]::MinValue; ScanAt=[datetime]::MinValue; RuleTicks=0L
        Count=0; Children=0; Shared=0; Missing=@(); Alerts=@(); Hold='Проверяю программы'; Error=''; Sources='' }
 }
 

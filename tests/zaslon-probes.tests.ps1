@@ -13,6 +13,19 @@
     $SelfTest=$true
     $Mock=$false
     $now=Get-Date
+    # Медленная смена 66 правил не равна сну. Пауза или зависание по-прежнему закрывают сеть.
+    $work=[TimeSpan]::FromSeconds(5).Ticks
+    Assert-Equal 'startup' (Test-TickGap $null $now 0) $false
+    Assert-Equal 'slow firewall writes' (Test-TickGap $now $now.AddSeconds(8) $work) $false
+    Assert-Equal 'sleep during writes' (Test-TickGap $now $now.AddSeconds(12) $work) $true
+    Assert-Equal 'stall without progress' (Test-TickGap $now $now.AddSeconds(7) 0) $true
+    Assert-Equal 'clock rollback' (Test-TickGap $now $now.AddSeconds(-1) $work) $true
+    Assert-Equal 'inconsistent timer' (Test-TickGap $now $now.AddSeconds(4) $work) $true
+    Assert-Equal 'boundary' (Test-TickGap $now $now.AddSeconds(6) 0) $false
+    Initialize-AppReader
+    Assert-Equal 'clock available' ([Zaslon.AppReader]::AwakeTicks() -gt 0) $true
+    Assert-Equal 'hung write' ([Zaslon.AppReader]::RuleWriteTicks(1)) 0
+    Assert-Equal 'missing clock' ([Zaslon.AppReader]::RuleWriteTicks(0)) 0
     $Config=@{PulseSeconds=3;LeakTestSeconds=10;CheckCountry=$true;AllowedCountries=@('KZ');CloseApps=@('Demo')}
     $run=@{Mode='Protect';Tunnel=@('100.97.0.2');CountryOkAt=$now;PulseAt=$now;LinkVerified=$true
         Apps=New-AppState;LeakFound=@();LeakProof='Proven';LeakAt=$now

@@ -61,7 +61,7 @@
     $null=[Zaslon.AppReader]::Audit($tree,@())
     # Локальная коллекция повторяет Add/Item/Remove. Системные правила не открываются.
     $store=[pscustomobject]@{Data=@{}; History=@(); Policy=$true}
-    $store | Add-Member ScriptMethod Add { param($r) $this.History+='add';$this.Data[$r.Name]=$r }
+    $store | Add-Member ScriptMethod Add { param($r) if (!$this.History.Count) { Start-Sleep -Milliseconds 65 };$this.History+='add';$this.Data[$r.Name]=$r }
     $store | Add-Member ScriptMethod Remove { param($n) $this.History+='remove';$this.Data.Remove($n) }
     $store | Add-Member ScriptMethod Item { param($n) $this.Data[$n] }
     $firewall=@{Rules=$store}
@@ -80,8 +80,11 @@
     $store.History=@()
     Test-RuleTransition $source
     Assert-Equal 'verify replacements before removing old' ($store.History -join '/') 'add/add/add/add/remove/remove/remove/remove'
+    Assert-Equal 'timed active writes' ($state.RuleTicks -gt 0) $true
+    $state.RuleTicks=0L
     Test-RuleTransition $source
     Assert-Equal 'no rewrites' $state.Changed 0
+    Assert-Equal 'no credit for unchanged rules' $state.RuleTicks 0
     $bad=@($store.Data.Values)[0]
     $bad.Enabled=$false
     Test-RuleTransition $source
@@ -90,8 +93,10 @@
     Test-RuleTransition $source
     Assert-Equal 'repair removed' $state.Changed 1
     $store.Policy=$false
+    $state.RuleTicks=0L
     Assert-Equal 'ineffective policy fails' (Test-Throws {Test-RuleTransition '*'}) $true
     Assert-Equal 'previous rules still present' $store.Data.Count 8
+    Assert-Equal 'unverified change gets no credit' $state.RuleTicks 0
     $store.Policy=$true
     Test-RuleTransition '*'
     Assert-Equal 'recover' $store.Data.Count 4

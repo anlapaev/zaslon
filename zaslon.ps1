@@ -3224,7 +3224,8 @@ function Invoke-Tick {
     # Сеть сменилась: проверяем все сразу, не дожидаясь расписания.
     $run.Net = @(Get-Network)
     $fingerprint = Get-NetworkFingerprint $run.Net
-    $gap = $run.LastTick -and (($now-$run.LastTick).TotalSeconds -gt 6 -or $now -lt $run.LastTick)
+    $gap = Test-TickGap $run.LastTick $now $run.Apps.RuleTicks
+    $run.Apps.RuleTicks=0L
     $changed = $fingerprint -ne $run.LastFp -or $gap
     if ($changed) {
         Stop-Pulse
