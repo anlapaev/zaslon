@@ -44,6 +44,68 @@
     foreach($bad in '', '*', 'x.exe', 'C:\apps\*.exe','\\host\demo.exe') {
         Assert-Equal "reject $bad" (Test-Throws { New-AppRule $bad '*' 2 }) $true
     }
+    # Поиск пакетов: реестр подменен, папки пакетов временные, чужие пакеты этого компьютера не читаются.
+    & {
+        $programFiles=$env:ProgramFiles
+        $env:ProgramFiles=Join-Path ([IO.Path]::GetTempPath()) "zaslon-packages-$([guid]::NewGuid().ToString('N'))"
+        try {
+            $store="$env:ProgramFiles\WindowsApps"
+            function New-TestKey($Name,$Values) {
+                [pscustomobject]@{PSChildName=$Name;Values=$Values} | Add-Member ScriptMethod GetValue { param($n) $this.Values[$n] } -PassThru
+            }
+            function Add-TestPackage([string]$Name,[string[]]$Files,[string]$Root=$store) {
+                foreach ($file in $Files) {
+                    $path="$Root\$Name\$file"
+                    $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+                    [IO.File]::WriteAllText($path,'')
+                }
+                New-TestKey $Name @{PackageRootFolder="$Root\$Name"}
+            }
+            $old='OpenAI.CodexPrimaryRuntime.v26-1-1-0_26.1.1.0_x64__aaa'
+            $new='OpenAI.CodexPrimaryRuntime.v27-5-2-0_27.5.2.0_x64__aaa'
+            $gone='OpenAI.CodexPrimaryRuntime.v25-9-9-0_25.9.9.0_x64__aaa'
+            $runtime='node\node.exe','git\bin\git-remote-https.exe','git\usr\bin\ls.exe','git\usr\bin\ssh.exe','pip\t64.exe','new-tool.exe','readme.txt'
+            $testPackages=@(
+                Add-TestPackage 'OpenAI.Codex_1.0.0.0_x64__bbb' 'app\Codex.exe','app\rg.exe'
+                Add-TestPackage $old $runtime
+                Add-TestPackage $new $runtime
+                New-TestKey $gone @{PackageRootFolder="$store\$gone"}
+                New-TestKey 'OpenAI.CodexEmpty_1.0.0.0_x64__aaa' @{}
+                Add-TestPackage 'OpenAI.CodexOutside_1.0.0.0_x64__aaa' 'outside.exe' "$env:ProgramFiles\Other"
+                Add-TestPackage 'NotOpenAI.Codex_1.0.0.0_x64__ccc' 'alien.exe'
+                Add-TestPackage 'OpenAI.Codec_1.0.0.0_x64__ccc' 'alien.exe'
+                Add-TestPackage 'ClaudeTools_1.0.0.0_x64__ccc' 'alien.exe'
+                Add-TestPackage 'Claude_1.0.0.0_x64__ddd' 'app\claude.exe'
+            )
+            $testMappings=@(
+                New-TestKey 'S-1-15-2-1-2-3-4-5-6-7' @{Moniker='openai.codexprimaryruntime.v27-5-2-0_aaa'}
+                New-TestKey 'S-1-15-2-7-6-5-4-3-2-1' @{Moniker='notopenai.codex_ccc'}
+                New-TestKey 'S-1-15-3-1' @{Moniker='openai.codex_bbb'}
+            )
+            function Test-Path { $true }
+            function Get-ChildItem { param($Path,$ErrorAction) if ($Path -like '*Mappings') { $testMappings } else { $testPackages } }
+            function Get-Item {}
+            function Find-TestTargets([string[]]$Names) {
+                @(Get-InstalledAppTargets $Names | Where-Object { $_ -like "$env:ProgramFiles\*" -or $_ -like 'S-1-*' } |
+                    ForEach-Object { $_.Replace("$store\",'') } | Sort-Object)
+            }
+            $found=Find-TestTargets @('codex')
+            foreach ($package in $old,$new) {
+                Assert-Equal "runtime package $($package.Substring(26,10))" (@($found -like "$package\*" | ForEach-Object { Split-Path $_ -Leaf } | Sort-Object) -join ',') 'git-remote-https.exe,new-tool.exe,node.exe,ssh.exe'
+            }
+            Assert-Equal 'main package kept whole' (@($found -like 'OpenAI.Codex_*').Count) 2
+            Assert-Equal 'removed version, empty key and outside folder skipped' (@($found -match 'v25-9-9|Empty|outside').Count) 0
+            Assert-Equal 'similar names ignored' (@($found -match 'alien|Claude').Count) 0
+            Assert-Equal 'package sid by family' (@($found -like 'S-1-*') -join ',') 'S-1-15-2-1-2-3-4-5-6-7'
+            Assert-Equal 'ChatGPT covers the same family' ((Find-TestTargets @('ChatGPT')) -join '|') ($found -join '|')
+            Assert-Equal 'Claude stays exact' ((Find-TestTargets @('claude')) -join '|') 'Claude_1.0.0.0_x64__ddd\app\claude.exe'
+            Assert-Equal 'no packages for other apps' (Find-TestTargets @('editor')).Count 0
+        }
+        finally {
+            if ($env:ProgramFiles -like '*\zaslon-packages-*' -and [IO.Directory]::Exists($env:ProgramFiles)) { [IO.Directory]::Delete($env:ProgramFiles,$true) }
+            $env:ProgramFiles=$programFiles
+        }
+    }
     function Get-InstalledAppTargets { 'C:\Apps\Demo.exe';'C:\Apps\Helper.exe' }
     $s=New-AppState
     $children=@(@{Name='Demo';Path=$id},@{Child=$true;Path='C:\Apps\Helper.exe'},@{Child=$true;Path='C:\Windows\pwsh.exe'})

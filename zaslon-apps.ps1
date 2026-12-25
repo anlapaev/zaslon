@@ -72,17 +72,13 @@ function New-AppRule([string]$Id,[string]$Sources,[int]$Direction,[string]$Group
     $rule
 }
 
-function Get-AppIdentity($Rule) {
-    if ($Rule.ApplicationName) { $Rule.ApplicationName } else { $Rule.LocalAppPackageId }
-}
-
 function Test-AppRule($Rule,[string]$Id,[int]$Direction,[string]$Sources) {
     $Rule.Enabled -and $Rule.Action -eq 0 -and $Rule.Direction -eq $Direction -and
     $Rule.Protocol -eq 256 -and $Rule.Profiles -eq 2147483647 -and !$Rule.ServiceName -and
     $Rule.InterfaceTypes -eq 'All' -and !$Rule.Interfaces -and $Rule.RemoteAddresses -eq '*' -and
     !$Rule.LocalUserOwner -and !$Rule.LocalUserAuthorizedList -and !$Rule.RemoteUserAuthorizedList -and
     !$Rule.RemoteMachineAuthorizedList -and !$Rule.SecureFlags -and
-    !($Rule.ApplicationName -and $Rule.LocalAppPackageId) -and (Get-AppIdentity $Rule) -eq $Id -and
+    !($Rule.ApplicationName -and $Rule.LocalAppPackageId) -and "$($Rule.ApplicationName)$($Rule.LocalAppPackageId)" -eq $Id -and
     $Rule.LocalAddresses -eq $Sources
 }
 
@@ -226,18 +222,31 @@ function Get-InstalledAppTargets([string[]]$Names) {
     $root='HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion'
     $packages=@()
     if ('claude' -in $Names) { $packages+='Claude' }
-    if ('codex' -in $Names -or 'ChatGPT' -in $Names) { $packages+='OpenAI.Codex' }
+    # У Codex есть отдельные пакеты среды выполнения с версией в имени: OpenAI.CodexPrimaryRuntime.v26-…
+    if ('codex' -in $Names -or 'ChatGPT' -in $Names) { $packages+='OpenAI.Codex*' }
     if ('ChatGPT' -in $Names) { $packages+='OpenAI.ChatGPT' }
+    # Утилиты среды выполнения, которые сами в сеть не выходят. Правило на каждую из них заметно
+    # замедлило бы такт окна. Любой файл не из списка получает запрет, поэтому новое закрыто сразу.
+    $offline='^(b2sum|basename|basenc|cat|chattr|cmp|comm|cp|cut|cygwin-console-helper|date|diff3?|dirname|echo|env|expr|false|find|' +
+        'gencat|getfacl|getopt|gmondump|grep|head|ls|lsattr|mkdir|mktemp|mv|newgrp|pathchk|printf|profiler|pwd|readlink|rebase|rm|rmdir|' +
+        'sdiff|sed|sort|tail|test|touch|tr|true|uname|uniq|wc|xargs|getprocaddr(32|64)|printf_n?gettext|git-sh-i18n--envsubst|' +
+        'brotli|docx2txt|docx-strip-pii|JxrDecApp|createdump|fastlist-[\d.]+-x(64|86)|(cli|gui)(-32|-64|-arm64)?|[tw](32|64|64-arm))$'
     if ($packages -and (Test-Path "$root\AppModel\Repository\Packages")) {
         foreach ($key in Get-ChildItem "$root\AppModel\Repository\Packages") {
-            if (($key.PSChildName -split '_')[0] -notin $packages) { continue }
+            $package=($key.PSChildName -split '_')[0]
+            if (!($packages | Where-Object { $package -like $_ })) { continue }
             $folder=$key.GetValue('PackageRootFolder')
             if (!$folder -or $folder -notlike "$env:ProgramFiles\WindowsApps\*") { continue }
+            # После обновления запись о прежней версии может пережить ее папку.
+            if (![IO.Directory]::Exists($folder)) { continue }
             # Полные пути нужны и для обычных Win32-процессов внутри пакета.
-            Get-ChildItem -LiteralPath $folder -Filter '*.exe' -Recurse -File | ForEach-Object FullName
+            foreach ($file in [IO.Directory]::GetFiles($folder,'*.exe','AllDirectories')) {
+                if ([IO.Path]::GetFileNameWithoutExtension($file) -notmatch $offline) { $file }
+            }
         }
         foreach ($key in Get-ChildItem "$root\AppContainer\Mappings" -ErrorAction SilentlyContinue) {
-            if (($key.GetValue('Moniker') -split '_')[0] -in $packages -and $key.PSChildName -match '^S-1-15-2-(\d+-){6}\d+$') { $key.PSChildName }
+            $package=($key.GetValue('Moniker') -split '_')[0]
+            if (($packages | Where-Object { $package -like $_ }) -and $key.PSChildName -match '^S-1-15-2-(\d+-){6}\d+$') { $key.PSChildName }
         }
     }
     foreach ($name in $Names) {
@@ -258,7 +267,7 @@ function Get-InstalledAppTargets([string[]]$Names) {
 
 # Сначала проверяем новую пару запретов и только после этого снимаем прежнюю.
 # Медленные вызовы Windows – в фоновом потоке: чтение действующей политики занимает около 3 с,
-# обход папок приложений – около 0,7 с, а такт окна идет раз в секунду. Такт только забирает готовое.
+# обход папок приложений – около 1,5 с, а такт окна идет раз в секунду. Такт только забирает готовое.
 function Start-AppBackground($State,[string]$Key,[scriptblock]$Script,[object[]]$Arguments) {
     if ($State.Jobs[$Key]) { return }
     $shell=[powershell]::Create().AddScript($Script)
@@ -295,7 +304,8 @@ function Sync-AppRules([string[]]$Targets,[string]$Sources,$Fw,[object[]]$Existi
     $keep=@{}
     foreach ($item in $Existing) {
         if ($item.Grouping -ne $Group -or !$item.Name.StartsWith("$Group ")) { continue }
-        $id=Get-AppIdentity $item
+        # Правил сотни, сверка идет каждый такт: вызов функции здесь дороже самого чтения свойств.
+        $id=if ($item.ApplicationName) { $item.ApplicationName } else { $item.LocalAppPackageId }
         $key="$($item.Direction)|$id"
         if ($wanted.ContainsKey($key) -and (Test-AppRule $item $id $item.Direction $Sources)) {
             $keep[$item.Name]=$true

@@ -14,6 +14,8 @@
 param([switch]$NoPush, [switch]$SkipSelfTest, [switch]$Auto)
 
 $ErrorActionPreference = 'Stop'
+# Сообщения коммитов и итоги проверок – в UTF-8, из какой бы консоли ни запустили выпуск.
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
 $root = Split-Path $PSScriptRoot
 . (Join-Path $root 'zaslon-core.ps1')
 
