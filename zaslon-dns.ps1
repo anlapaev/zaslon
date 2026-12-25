@@ -396,6 +396,7 @@ function Invoke-DnsAction {
             return @{ Title='Параметры восстановлены'; Info='Windows снова использует прежние настройки DNS.'; CanApply=$true }
         }
         if ($Action -in 'Inspect','Disable') {
+            $result.ProfileReady = [bool]($state.Active -and $state.Own)
             if ($state.Active) {
                 $result.Title = 'DNS через HTTPS включен'
                 $result.Info = 'Windows запрещает открытый DNS для этих серверов. Нажмите «Проверить», чтобы проверить связь через VPN.'

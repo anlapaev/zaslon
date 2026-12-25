@@ -27,7 +27,7 @@ param(
     [string]$UpdateSource = ''                 # откуда брать обновления (по умолчанию из source.txt)
 )
 
-$AppVersion = '3.15'
+$AppVersion = '3.16'
 
 $ErrorActionPreference = 'Stop'
 if ($SelfTest) { $Mock = $true }
@@ -35,6 +35,9 @@ if ($SelfTest) { $Mock = $true }
 . (Join-Path $PSScriptRoot 'zaslon-core.ps1')
 
 $ConfigFile = Join-Path $PSScriptRoot 'config.json'
+$script:configHash = (Get-FileHash -LiteralPath $ConfigFile).Hash
+$previousConfig = Join-Path $PSScriptRoot 'config.previous.json'
+$setupMarker = Join-Path $PSScriptRoot 'setup.pending'
 $Config = Get-Content $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
 # Пункты, которых нет в старых настройках.
 $defaults = [ordered]@{
@@ -88,7 +91,6 @@ $TaskName = 'Zaslon'
 $ServerFile = Join-Path $PSScriptRoot 'servers.txt'
 $LogFile = Join-Path $PSScriptRoot 'zaslon.log'
 $Curl = Join-Path $env:SystemRoot 'System32\curl.exe'
-$NeverClose = 'amnezia|openvpn|wireguard|tun2socks|xray'
 
 # Выдуманный компьютер для демо-режима.
 $demo = @{
@@ -1290,10 +1292,6 @@ $appNames = @{
     claude = 'Claude и Claude Code'; chatgpt = 'ChatGPT'; codex = 'Codex'; chrome = 'Google Chrome'; msedge = 'Microsoft Edge'; firefox = 'Firefox'
     telegram = 'Telegram'; code = 'VS Code'; cursor = 'Cursor'; opera = 'Opera'; brave = 'Brave'; yandex = 'Яндекс Браузер'
 }
-# Эти процессы закрывать нельзя: без них не работает Windows или сам Заслон.
-$ProtectedApps = '^(explorer|dwm|winlogon|csrss|lsass|services|svchost|smss|wininit|system|registry|idle|powershell|pwsh|conhost|' +
-    'sihost|taskhostw|ctfmon|fontdrvhost|searchhost|startmenuexperiencehost|shellexperiencehost|textinputhost|' +
-    'applicationframehost|systemsettings|lockapp|runtimebroker|securityhealthsystray|msmpeng|amnezia.*|openvpn|wireguard|tun2socks|xray)$'
 
 function Get-CountryName([string]$Code) {
     if ($countryNames.ContainsKey($Code)) { $countryNames[$Code] } else { $Code }
@@ -1732,9 +1730,24 @@ function Complete-DnsTask {
     }
     Show-DnsResult $result
     Update-DnsToggle
+    if ($job.Export) {
+        $ui.SetupExport.IsEnabled = $true
+        if ($result.Failed) { Show-SetupMessage 'Экспорт не выполнен' $result.Info; return }
+        $mode = if (!$result.ProfileReady) { 'Keep' } elseif ($run.DnsAuto) { 'Auto' } else { 'Https' }
+        Export-Setup $mode
+    }
+    if ($job.Action -eq 'Apply' -and $run.SetupAuto) {
+        $run.SetupAuto = $false
+        if (!$result.Failed) { Start-DnsTask 'Enable' }
+    }
 }
 
-function Set-Tab([string]$Name) {
+function Set-Tab([string]$Name, [switch]$SkipInspect) {
+    if ($run.Draft) {
+        $ui.SetupPane.Visibility = 'Collapsed'
+        $ui.TabStrip.IsEnabled = $true
+        $run.Draft = $null
+    }
     $run.Tab = $Name
     foreach ($tab in 'Main', 'Log', 'Dns', 'Site', 'Settings') {
         $on = $tab -eq $Name
@@ -1745,7 +1758,7 @@ function Set-Tab([string]$Name) {
     $ui.HeroCard.Visibility = Get-Visibility ($Name -eq 'Main')
     if ($Name -eq 'Log') { $run.EventsChanged = $true }
     if ($Name -eq 'Settings') { Sync-Settings }
-    if ($Name -eq 'Dns') { Start-DnsTask 'Inspect' }
+    if ($Name -eq 'Dns' -and !$SkipInspect) { Start-DnsTask 'Inspect' }
     Update-Ui
 }
 
@@ -2455,7 +2468,166 @@ function Update-BypassSummary {
     $ui.BypassShow.Visibility = Get-Visibility (@($run.ActiveBypass).Count -gt 0)
 }
 
+# Мастер изменяет только черновик до подтверждения на последнем шаге.
+function Get-SetupSummary($Profile) {
+    $labels = @{ AllowedCountries='Страны'; CloseApps='Программы'; CheckCountry='Проверка страны'
+        CloseAppsOnForeign='Закрывать при запрете'; CloseAppsOnVpnDrop='Закрывать при обрыве'
+        CloseAppsDelaySeconds='Задержка, с'; RepairFirewall='Восстановление брандмауэра'
+        KeepLog='Журнал на диске'; ExclusionsPolicy='Исключения VPN' }
+    $modes = @{ ask='спрашивать'; allow='разрешать'; block='закрывать' }
+    foreach ($key in 'AllowedCountries','CloseApps','CheckCountry','CloseAppsOnForeign','CloseAppsOnVpnDrop','CloseAppsDelaySeconds','RepairFirewall','KeepLog','ExclusionsPolicy') {
+        $pair = foreach ($obj in $Config,$Profile) {
+            if ($key -eq 'ExclusionsPolicy') { $modes[$obj.$key] }
+            elseif ($key -in $profileFlags) { if ($obj.$key) { 'да' } else { 'нет' } }
+            elseif ($key -eq 'CloseApps' -and !$obj.CloseApps.Count) { 'нет' }
+            else { $obj.$key -join ', ' }
+        }
+        $value = if ($pair[0] -ceq $pair[1]) { $pair[1] } else { $pair -join ' → ' }
+        "$($labels[$key]) · $value"
+    }
+    switch ($Profile.Dns) {
+        'Keep' { 'DNS · оставить как есть' }
+        'Https' { 'DNS · настроить HTTPS' }
+        'Auto' { 'DNS · HTTPS и автовосстановление' }
+    }
+}
+
+function Show-SetupStep([int]$Step) {
+    $run.SetupStep = $Step
+    $ui.SetupStep.Text = "$($run.SetupSource)   /   Шаг $Step из 3"
+    $ui.SetupError.Text = ''
+    $ui.SetupBack.Visibility = Get-Visibility ($Step -gt 1)
+    $ui.SetupNext.Content = @('Далее','К проверке','Применить')[$Step-1]
+    $ui.SetupTitle.Text = @('Страны и программы','Правила защиты','Проверьте настройки')[$Step-1]
+    $ui.SetupHint.Text = @('Укажите страны, через которые вы выходите в интернет, и программы, которые нужно закрыть при сбое.',
+        'Выберите, как действовать при потере связи, запрете по стране и появлении исключений VPN.',
+        'Стрелка показывает, что изменится. Прежние настройки Заслона можно будет вернуть. DNS восстанавливается отдельно.')[$Step-1]
+    $ui.SetupBasics.Visibility = Get-Visibility ($Step -eq 1)
+    $ui.SetupRules.Visibility = Get-Visibility ($Step -eq 2)
+    $ui.SetupReview.Visibility = Get-Visibility ($Step -eq 3)
+    if ($Step -eq 3) {
+        $p = $run.Draft
+        $ui.SetupSummary.Text = (Get-SetupSummary $p) -join [Environment]::NewLine
+        $warnings = @(
+            if (!$p.CheckCountry -or !$p.CloseAppsOnForeign -or !$p.CloseAppsOnVpnDrop -or !$p.RepairFirewall -or !$p.CloseApps.Count) {
+                'Часть защиты выключена. Проверьте выбор на предыдущем шаге.'
+            }
+            if ($p.ExclusionsPolicy -eq 'allow') { 'Сайты из исключений AmneziaVPN увидят ваш адрес вне VPN.' }
+            if ($p.CloseApps.Count -and ($p.CloseAppsOnForeign -or $p.CloseAppsOnVpnDrop)) { 'При срабатывании защиты можно потерять несохраненную работу.' }
+        )
+        $ui.SetupRisk.Text = $warnings -join [Environment]::NewLine
+    }
+    $ui.SetupScroll.ScrollToTop()
+}
+
+function Start-Setup($Profile, [string]$Source = 'Мастер', [int]$Step = 1) {
+    if (!$Profile) { $Profile = New-ZaslonProfile $Config }
+    Assert-ZaslonProfile $Profile
+    Set-Tab 'Settings'
+    $run.SetupSource = $Source
+    $run.Draft = $Profile
+    $run.SetupHash = $script:configHash
+    $ui.SetupCountries.Text = $Profile.AllowedCountries -join ', '
+    $ui.SetupApps.Text = $Profile.CloseApps -join ', '
+    $ui.SetupDelay.Text = [string]$Profile.CloseAppsDelaySeconds
+    foreach ($key in $profileFlags) { $ui["Setup$key"].IsChecked = $Profile.$key }
+    $ui.SetupAsk.IsChecked = $Profile.ExclusionsPolicy -eq 'ask'
+    $ui.SetupAllow.IsChecked = $Profile.ExclusionsPolicy -eq 'allow'
+    $ui.SetupBlock.IsChecked = $Profile.ExclusionsPolicy -eq 'block'
+    $ui.SetupDns.IsChecked = $Profile.Dns -ne 'Keep'
+    $ui.SetupAuto.IsChecked = $Profile.Dns -eq 'Auto'
+    $ui.TabStrip.IsEnabled = $false
+    $ui.PageSettings.Visibility = 'Collapsed'
+    $ui.SetupPane.Visibility = 'Visible'
+    Show-SetupStep $Step
+}
+
+function Close-Setup {
+    Set-Tab 'Settings'
+    $ui.PageSettings.ScrollToTop()
+}
+
+function Apply-Setup {
+    if ($run.DnsJob) { throw 'Дождитесь окончания проверки сети и нажмите «Применить» еще раз.' }
+    $p = $run.Draft
+    $next = Merge-ZaslonProfile $Config $p
+    if (!$Mock) {
+        if ($script:configHash -ne $run.SetupHash) { throw 'Настройки изменились. Откройте мастер заново.' }
+        $script:configHash = Write-ZaslonConfig $ConfigFile $run.SetupHash $next $previousConfig
+    }
+    $script:Config = $next
+    Stop-CountryCheck
+    $run.RouteKey = ''
+    $run.NextServerScan = $run.NextFull = $run.NextCountry = Get-Date
+    $counter.Failures = 0
+    $launchGuard.Names = @(if ($run.Travel) { Get-TravelApps } else { @($Config.CloseApps) })
+    Close-Setup
+    if ($facts.Foreign -and $run.ForeignCodes.Count -and !@($run.ForeignCodes | Where-Object { $_ -notin $Config.AllowedCountries }).Count) { Restore-Internet }
+    if (!$Mock -and [IO.File]::Exists($setupMarker)) { [IO.File]::Delete($setupMarker) }
+    Show-Note 'Настройки Заслона сохранены' 'Проверка защиты продолжится с новыми параметрами.'
+    if ($p.Dns -ne 'Keep') {
+        Set-Tab 'Dns' -SkipInspect
+        $run.SetupAuto = $p.Dns -eq 'Auto' -and !$run.DnsAuto
+        Start-DnsTask 'Apply'
+        if ($Mock -and $run.SetupAuto -and $demo.DnsOn) { Start-DnsTask 'Enable' }
+        if (!$run.DnsJob) { $run.SetupAuto = $false }
+    }
+}
+
+function Step-Setup {
+    try {
+        $p = $run.Draft
+        switch ($run.SetupStep) {
+            1 {
+                $p.AllowedCountries = @($ui.SetupCountries.Text.ToUpperInvariant() -split '[,;\s]+' | Where-Object { $_ })
+                $p.CloseApps = @($ui.SetupApps.Text -split '[,;\r\n]+' | ForEach-Object { $_.Trim() -replace '\.exe$','' } | Where-Object { $_ })
+                Assert-ZaslonProfile $p
+                Show-SetupStep 2
+            }
+            2 {
+                if ($ui.SetupDelay.Text -notmatch '^[0-9]{1,2}$') { throw 'Укажите задержку в секундах от 0 до 60.' }
+                $p.CloseAppsDelaySeconds = [int]$ui.SetupDelay.Text
+                foreach ($key in $profileFlags) { $p.$key = [bool]$ui["Setup$key"].IsChecked }
+                $p.ExclusionsPolicy = if ($ui.SetupAllow.IsChecked) { 'allow' } elseif ($ui.SetupBlock.IsChecked) { 'block' } else { 'ask' }
+                $p.Dns = if (!$ui.SetupDns.IsChecked) { 'Keep' } elseif ($ui.SetupAuto.IsChecked) { 'Auto' } else { 'Https' }
+                Assert-ZaslonProfile $p
+                Show-SetupStep 3
+            }
+            3 { Apply-Setup }
+        }
+    } catch { $ui.SetupError.Text = $_.Exception.Message }
+}
+
+function Show-SetupMessage($Title,$Text) {
+    Show-Dialog $Title $Text @(@{Text='Закрыть'; Primary=$true; Do={}})
+}
+
+function Import-Setup {
+    try {
+        $dialog = New-Object Microsoft.Win32.OpenFileDialog
+        $dialog.Title = 'Импорт настроек Заслона'
+        $dialog.Filter = 'Профиль Заслона (*.json)|*.json'
+        if ($dialog.ShowDialog($window)) { Start-Setup (Read-ZaslonProfile $dialog.FileName) 'Импорт' 3 }
+    } catch { Show-SetupMessage 'Импорт не выполнен' $_.Exception.Message }
+}
+
+function Export-Setup([string]$Dns) {
+    try {
+        $dialog = New-Object Microsoft.Win32.SaveFileDialog
+        $dialog.Title = 'Экспорт настроек Заслона'
+        $dialog.FileName = 'Zaslon-' + (Get-Date -Format 'yyyy-MM-dd-HHmmss') + '.json'
+        $dialog.DefaultExt = '.json'
+        $dialog.Filter = 'Профиль Заслона (*.json)|*.json'
+        $dialog.OverwritePrompt = $false
+        $dialog.InitialDirectory = [Environment]::GetFolderPath('MyDocuments')
+        if (!$dialog.ShowDialog($window)) { return }
+        Write-ZaslonProfile $dialog.FileName (New-ZaslonProfile $Config $Dns)
+        Show-SetupMessage 'Настройки экспортированы' 'Откройте этот файл через «Настройки» → «Импорт» на другом компьютере. Системные правила Windows остаются на этом компьютере.'
+    } catch { Show-SetupMessage 'Экспорт не выполнен' $_.Exception.Message }
+}
+
 function Sync-Settings {
+    $ui.SetupRestore.Visibility = Get-Visibility (!$Mock -and [IO.File]::Exists($previousConfig))
     $run.UiSync = $true
     $run.ChipButtons = @{}
     $ui.SetCountry.IsChecked = [bool]$Config.CheckCountry
@@ -2488,7 +2660,7 @@ function Sync-Settings {
 
 function Save-Config {
     if ($Mock) { return }
-    try { $Config | ConvertTo-Json -Depth 4 | Set-Content -Path $ConfigFile -Encoding UTF8 }
+    try { $script:configHash = Write-ZaslonConfig $ConfigFile $script:configHash $Config }
     catch { Show-Note 'Настройки не сохранены' $_.Exception.Message 'Error' }
 }
 
@@ -2669,7 +2841,7 @@ $window.add_KeyDown({
     param($s, $e)
     if ($e.Key -eq 'Escape') {
         $e.Handled = $true
-        if ($ui.Overlay.Visibility -eq 'Visible') { Hide-Dialog } else { $window.Hide() }
+        if ($ui.Overlay.Visibility -eq 'Visible') { Hide-Dialog } elseif ($run.Draft) { Close-Setup } else { $window.Hide() }
     }
     elseif ($e.Key -eq 'Return' -and $ui.Overlay.Visibility -eq 'Visible' -and $run.DialogPrimary -and -not $run.DialogOptions) {
         $e.Handled = $true
@@ -2678,6 +2850,26 @@ $window.add_KeyDown({
 })
 $ui.Overlay.add_MouseLeftButtonDown({ param($s, $e) if ($e.OriginalSource -eq $ui.Overlay) { Hide-Dialog } })
 $ui.OverlayFilter.add_TextChanged({ if ($run.DialogOptions) { Update-DialogOptions } })
+$ui.SetupStart.add_Click({ Invoke-Safe { Start-Setup } })
+$ui.SetupNext.add_Click({ Invoke-Safe { Step-Setup } })
+$ui.SetupBack.add_Click({ Invoke-Safe { Show-SetupStep ($run.SetupStep - 1) } })
+$ui.SetupCancel.add_Click({ Invoke-Safe { Close-Setup } })
+$ui.SetupCountries.add_TextChanged({
+    $countries = @($ui.SetupCountries.Text.ToUpperInvariant() -split '[,;\s]+' | Where-Object { $_ -match '^[A-Z]{2}$' } | ForEach-Object { Get-CountryName $_ })
+    $ui.SetupCountryNames.Text = 'Коды через запятую, например KZ, RU.' + $(if ($countries) { [Environment]::NewLine + ($countries -join ', ') })
+})
+$ui.SetupImport.add_Click({ Invoke-Safe { Import-Setup } })
+$ui.SetupLoad.add_Click({ Invoke-Safe { Import-Setup } })
+$ui.SetupRestore.add_Click({ Invoke-Safe {
+    $old = Get-Content -LiteralPath $previousConfig -Encoding UTF8 -Raw | ConvertFrom-Json
+    Start-Setup (New-ZaslonProfile $old) 'Восстановление' 3
+} })
+$ui.SetupExport.add_Click({ Invoke-Safe {
+    if ($run.DnsJob) { Show-SetupMessage 'Проверка сети' 'Дождитесь окончания проверки и повторите экспорт.'; return }
+    if ($Mock) { Show-SetupMessage 'Демонстрация' 'В демо-режиме файл не создается.'; return }
+    Start-DnsTask 'Inspect'
+    if ($run.DnsJob) { $run.DnsJob.Export = $true; $ui.SetupExport.IsEnabled = $false }
+} })
 $ui.TabMain.add_Click({ Invoke-Safe { Set-Tab 'Main' } })
 $ui.TabLog.add_Click({ Invoke-Safe { Set-Tab 'Log' } })
 $ui.TabDns.add_Click({ Invoke-Safe { Set-Tab 'Dns' } })
@@ -3053,6 +3245,10 @@ function Invoke-Tick {
     Update-Tray
     Update-Ui
     if ($run.DnsJob) { Complete-DnsTask }
+    if ($run.Draft) {
+        $country = @($run.CountrySeen | Where-Object { $_ } | Sort-Object -Unique | ForEach-Object { Get-CountryName $_ }) -join ', '
+        $ui.SetupVpn.Text = if (!$facts.VpnUp) { 'Подключите AmneziaVPN' } elseif ($country) { "AmneziaVPN · $country" } else { 'AmneziaVPN подключен' }
+    }
     Update-DnsWatch $now $changed
     $run.TickMs.Add($watch.Elapsed.TotalMilliseconds)
     if ($run.TickMs.Count -gt 20) { $run.TickMs.RemoveAt(0) }
@@ -3093,6 +3289,9 @@ $timer.add_Tick({
     finally { $script:inTick = $false; $script:fwSnap = $null }
 })
 $timer.Start()
+if (!$Mock -and [IO.File]::Exists($setupMarker)) {
+    Invoke-Safe { Show-Window; Start-Setup (New-ZaslonProfile $Config 'Auto') 'Первый запуск' }
+}
 
 if ($Mock -and -not $SelfTest) { Open-StandIn; Show-Window }
 
@@ -3373,7 +3572,15 @@ if ($SelfTest) {
         @{ Expect = 'Protected'; Check = { $run.DnsAuto -and $ui.DnsAuto.IsChecked }; Shot='24-auto'; Do={ Invoke-UiClick $ui.DnsUndo } }
         @{ Expect = 'Protected'; Check = { Test-Dialog 'Вернуть прежние настройки?' }; Shot='23-dns-undo'; Do={ Invoke-DialogButton 'Отмена'; Invoke-UiClick $ui.DnsUndo; Invoke-DialogButton 'Вернуть настройки' } }
         @{ Expect = 'Protected'; Check = { $ui.DnsApply.IsEnabled -and !$ui.DnsUndo.IsEnabled -and !$demo.DnsOn -and !$run.DnsAuto }; Do={ Invoke-UiClick $ui.TabSite; $ui.SiteInput.Text='example.com'; Invoke-UiClick $ui.SiteCheck } }
-        @{ Expect = 'Protected'; Check = { $ui.PageSite.IsVisible -and $ui.SiteStep4.Text -eq 'HTTP 200' }; Shot='25-site'; Do={ Stop-App } }
+        @{ Expect = 'Protected'; Check = { $ui.PageSite.IsVisible -and $ui.SiteStep4.Text -eq 'HTTP 200' }; Shot='25-site'; Do={ Invoke-UiClick $ui.TabSettings; $ui.PageSettings.ScrollToTop() } }
+        @{ Expect = 'Protected'; Check = { $ui.SetupStart.IsVisible }; Shot='26-profile'; Do={ Invoke-UiClick $ui.SetupStart } }
+        @{ Expect = 'Protected'; Check = { $run.SetupStep -eq 1 -and $ui.SetupPane.IsVisible }; Shot='27-first'; Do={ $ui.SetupCountries.Text=''; Invoke-UiClick $ui.SetupNext } }
+        @{ Expect = 'Protected'; Check = { $run.SetupStep -eq 1 -and $ui.SetupError.Text }; Do={ $ui.SetupCountries.Text='KZ, RU'; Invoke-UiClick $ui.SetupNext } }
+        @{ Expect = 'Protected'; Check = { $run.SetupStep -eq 2 }; Shot='28-rules'; Do={ $ui.SetupDelay.Text='8'; Invoke-UiClick $ui.SetupNext } }
+        @{ Expect = 'Protected'; Check = { $run.SetupStep -eq 3 -and $ui.SetupSummary.Text -match 'KZ, RU' }; Shot='29-review'; Do={ Invoke-UiClick $ui.SetupBack; Invoke-UiClick $ui.SetupCancel } }
+        @{ Expect = 'Protected'; Check = { !$run.Draft -and $Config.CloseAppsDelaySeconds -ne 8 }; Do={ $profile = New-ZaslonProfile $Config; $profile.CloseAppsDelaySeconds=8; Start-Setup $profile 'Импорт' 3 } }
+        @{ Expect = 'Protected'; Check = { $run.SetupStep -eq 3 -and $Config.CloseAppsDelaySeconds -ne 8 }; Do={ Invoke-UiClick $ui.SetupNext } }
+        @{ Expect = 'Protected'; Check = { !$run.Draft -and $Config.CloseAppsDelaySeconds -eq 8 }; Do={ Stop-App } }
     )
     $smoke = New-Object System.Windows.Threading.DispatcherTimer
     $smoke.Interval = [TimeSpan]::FromMilliseconds(2200)

@@ -346,5 +346,6 @@ Assert-Equal 'respect disabled switch' $facts.CountryHold $false
     Assert-Equal 'empty scan keeps firewall healthy' $facts.LockOk $true
 }
 . (Join-Path $PSScriptRoot 'zaslon-dns.tests.ps1')
+. (Join-Path $PSScriptRoot 'zaslon-profile.tests.ps1')
 "checks: $script:total, failed: $script:failed"
 if ($script:failed) { exit 1 }

@@ -341,7 +341,7 @@
             </WrapPanel>
           </Grid>
 
-          <StackPanel Orientation="Horizontal" Margin="18,10,18,0">
+          <StackPanel x:Name="TabStrip" Orientation="Horizontal" Margin="18,10,18,0">
             <Button x:Name="TabMain" Style="{StaticResource Tab}" Content="Главная"/>
             <Button x:Name="TabLog" Style="{StaticResource Tab}" Content="Журнал"/>
             <Button x:Name="TabDns" Style="{StaticResource Tab}" Content="DNS" ToolTip="Защищенный DNS"/>
@@ -635,6 +635,18 @@
       <!-- НАСТРОЙКИ -->
       <ScrollViewer x:Name="PageSettings" Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="18,6,12,18" Visibility="Collapsed">
         <StackPanel Margin="0,0,6,0">
+          <TextBlock Text="Настройка и перенос" Style="{StaticResource Header}" Margin="2,12,0,9"/>
+          <Border Style="{StaticResource Panel}" Padding="14,12">
+            <StackPanel>
+              <TextBlock Style="{StaticResource Hint}" Text="Настройте защиту пошагово или перенесите ее параметры на другой компьютер."/>
+              <WrapPanel Margin="0,11,0,0">
+                <Button x:Name="SetupStart" Style="{StaticResource BtnPrimary}" Content="Мастер" Margin="0,0,8,0"/>
+                <Button x:Name="SetupExport" Style="{StaticResource Btn}" Content="Экспорт" Margin="0,0,8,0"/>
+                <Button x:Name="SetupImport" Style="{StaticResource Btn}" Content="Импорт"/>
+              </WrapPanel>
+              <Button x:Name="SetupRestore" Visibility="Collapsed" Style="{StaticResource BtnLink}" Content="Вернуть предыдущие настройки" HorizontalAlignment="Left" Margin="-7,5,0,-5"/>
+            </StackPanel>
+          </Border>
           <TextBlock Text="Страна" Style="{StaticResource Header}" Margin="2,12,0,9"/>
           <Border Style="{StaticResource Panel}" Padding="14,13">
             <StackPanel>
@@ -751,6 +763,78 @@
           </StackPanel>
         </StackPanel>
       </ScrollViewer>
+
+      <!-- Черновик мастера закрывает только рабочую область. Строка состояния остается видна. -->
+      <Grid x:Name="SetupPane" Grid.Row="1" Visibility="Collapsed" Margin="18,14,18,16" KeyboardNavigation.TabNavigation="Cycle">
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <StackPanel>
+          <TextBlock x:Name="SetupStep" Style="{StaticResource Hint}" Foreground="{DynamicResource Accent}" FontWeight="SemiBold"/>
+          <TextBlock x:Name="SetupTitle" FontFamily="{StaticResource Display}" Foreground="{DynamicResource Text}" FontWeight="SemiBold" FontSize="20" Margin="0,4,0,5"/>
+          <TextBlock x:Name="SetupHint" Style="{StaticResource Hint}" Margin="0,0,4,12"/>
+        </StackPanel>
+        <ScrollViewer x:Name="SetupScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,0,6,4">
+          <StackPanel>
+            <StackPanel x:Name="SetupBasics">
+              <Border Style="{StaticResource Panel}" Padding="14,12">
+                <StackPanel>
+                  <TextBlock x:Name="SetupVpn" FontWeight="SemiBold" TextWrapping="Wrap" Foreground="{DynamicResource Text}"/>
+                  <TextBlock Style="{StaticResource Hint}" Text="VPN настраивается отдельно. Заслон проверяет подключение на этом компьютере." Margin="0,5,0,0"/>
+                </StackPanel>
+              </Border>
+              <TextBlock Text="Разрешенные страны" Style="{StaticResource Header}"/>
+              <TextBox x:Name="SetupCountries" AutomationProperties.Name="Коды стран" MaxLength="1200" CharacterCasing="Upper" TextWrapping="Wrap" MaxHeight="90" VerticalScrollBarVisibility="Auto"/>
+              <TextBlock x:Name="SetupCountryNames" Style="{StaticResource Hint}" Margin="1,5,0,0"/>
+              <TextBlock Text="Программы под защитой" Style="{StaticResource Header}"/>
+              <TextBox x:Name="SetupApps" AutomationProperties.Name="Имена программ" TextWrapping="Wrap" MaxHeight="104" VerticalScrollBarVisibility="Auto"/>
+              <TextBlock Style="{StaticResource Hint}" Text="Имена процессов через запятую, без .exe. При срабатывании защиты Заслон закроет эти программы." Margin="1,6,0,0"/>
+              <Button x:Name="SetupLoad" Style="{StaticResource BtnLink}" Content="Загрузить настройки из файла" HorizontalAlignment="Left" Margin="-7,14,0,0"/>
+            </StackPanel>
+            <StackPanel x:Name="SetupRules" Visibility="Collapsed">
+              <Border Style="{StaticResource Panel}" Padding="13,12">
+                <StackPanel>
+                  <CheckBox x:Name="SetupCheckCountry" Style="{StaticResource Toggle}" Content="Проверять страну подключения" Margin="0,0,0,0"/>
+                  <CheckBox x:Name="SetupCloseAppsOnForeign" Style="{StaticResource Toggle}" Content="Закрывать при запрете по стране" Margin="0,12,0,0"/>
+                  <CheckBox x:Name="SetupCloseAppsOnVpnDrop" Style="{StaticResource Toggle}" Content="Закрывать при потере VPN или связи" Margin="0,12,0,0"/>
+                  <DockPanel Margin="0,10,0,0">
+                    <TextBox x:Name="SetupDelay" DockPanel.Dock="Right" AutomationProperties.Name="Задержка в секундах" Width="54" Padding="6,3" TextAlignment="Center" MaxLength="2"/>
+                    <TextBlock Style="{StaticResource Hint}" VerticalAlignment="Center" Text="Задержка при потере связи, с"/>
+                  </DockPanel>
+                  <CheckBox x:Name="SetupRepairFirewall" Style="{StaticResource Toggle}" Content="Восстанавливать брандмауэр" Margin="0,12,0,0"/>
+                  <CheckBox x:Name="SetupKeepLog" Style="{StaticResource Toggle}" Content="Сохранять журнал на диск" Margin="0,12,0,0"/>
+                </StackPanel>
+              </Border>
+              <TextBlock Text="Исключения AmneziaVPN" Style="{StaticResource Header}" Margin="1,14,0,7"/>
+              <WrapPanel>
+                <RadioButton x:Name="SetupAsk" GroupName="Policy" Content="Спрашивать" Foreground="{DynamicResource Text}" Margin="0,3,12,5"/>
+                <RadioButton x:Name="SetupBlock" GroupName="Policy" Content="Закрывать" Foreground="{DynamicResource Text}" Margin="0,3,12,5"/>
+                <RadioButton x:Name="SetupAllow" GroupName="Policy" Content="Разрешать" Foreground="{DynamicResource Text}" Margin="0,3,12,5"/>
+              </WrapPanel>
+              <TextBlock Text="DNS через HTTPS" Style="{StaticResource Header}" Margin="1,12,0,7"/>
+              <Border Style="{StaticResource Panel}" Padding="13,12">
+                <StackPanel>
+                  <CheckBox x:Name="SetupDns" Style="{StaticResource Toggle}" Content="Настроить Google и Cloudflare"/>
+                  <CheckBox x:Name="SetupAuto" IsEnabled="{Binding IsChecked,ElementName=SetupDns}" Style="{StaticResource Toggle}" Content="Включить автовосстановление" Margin="0,12,0,0"/>
+                  <TextBlock Style="{StaticResource Hint}" Margin="0,8,0,0" Text="Если оба пункта выключены, DNS не изменится."/>
+                </StackPanel>
+              </Border>
+            </StackPanel>
+            <StackPanel x:Name="SetupReview" Visibility="Collapsed">
+              <Border Style="{StaticResource Panel}" Padding="14,12">
+                <TextBlock x:Name="SetupSummary" Foreground="{DynamicResource Text}" LineHeight="22" TextWrapping="Wrap"/>
+              </Border>
+              <TextBlock x:Name="SetupRisk" Foreground="{DynamicResource Text}" TextWrapping="Wrap" Margin="1,12,0,0" LineHeight="19"/>
+            </StackPanel>
+          </StackPanel>
+        </ScrollViewer>
+        <StackPanel Grid.Row="2">
+          <TextBlock x:Name="SetupError" Foreground="{DynamicResource Accent}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Assertive" Margin="0,5,0,6"/>
+          <DockPanel LastChildFill="False">
+            <Button x:Name="SetupCancel" Style="{StaticResource BtnLink}" Content="Отмена" Margin="-6,0,0,0"/>
+            <Button x:Name="SetupNext" DockPanel.Dock="Right" Style="{StaticResource BtnPrimary}" MinWidth="98"/>
+            <Button x:Name="SetupBack" DockPanel.Dock="Right" Style="{StaticResource Btn}" Content="Назад" Margin="0,0,8,0"/>
+          </DockPanel>
+        </StackPanel>
+      </Grid>
 
       <!-- диалог поверх окна: подтверждения и выбор из списка -->
       <Grid x:Name="Overlay" Grid.RowSpan="2" Background="{DynamicResource Shade}" Visibility="Collapsed">

@@ -15,6 +15,82 @@ function Get-TravelSpec([string[]]$Addresses, [string]$Tag) {
        Protocol = 256; RemotePorts = '*'; RemoteAddresses = $list -join ',' }
 }
 
+# Переносим только параметры пользователя. Сетевые адреса и источники обновлений остаются локальными.
+$NeverClose = 'amnezia|openvpn|wireguard|tun2socks|xray'
+$ProtectedApps = '^(explorer|dwm|winlogon|csrss|lsass|services|svchost|smss|wininit|system|registry|idle|powershell|pwsh|conhost|' +
+    'sihost|taskhostw|ctfmon|fontdrvhost|searchhost|startmenuexperiencehost|shellexperiencehost|textinputhost|' +
+    'applicationframehost|systemsettings|lockapp|runtimebroker|securityhealthsystray|msmpeng|amnezia.*|openvpn|wireguard|tun2socks|xray)$'
+$profileFlags = @('CheckCountry','CloseAppsOnForeign','CloseAppsOnVpnDrop','RepairFirewall','KeepLog')
+$profileKeys = $profileFlags + @('AllowedCountries','CloseApps','CloseAppsDelaySeconds','ExclusionsPolicy')
+
+function New-ZaslonProfile($Settings, [string]$Dns = 'Keep') {
+    $data = [ordered]@{ Format='Zaslon/1'; Dns=$Dns }
+    foreach ($key in $profileKeys) { $data[$key] = $Settings.$key }
+    [pscustomobject]$data
+}
+
+function Assert-ZaslonProfile($Profile) {
+    $keys = $profileKeys + @('Format','Dns')
+    if ($Profile -isnot [pscustomobject] -or $Profile.Format -isnot [string] -or $Profile.Format -cne 'Zaslon/1' -or
+        (Compare-Object $keys @($Profile.PSObject.Properties.Name) -CaseSensitive)) { throw 'Нужен файл настроек Заслона формата Zaslon/1 без лишних полей.' }
+    foreach ($key in $profileFlags) {
+        if ($Profile.$key -isnot [bool]) { throw "Ожидался переключатель $key." }
+    }
+    if ($Profile.Dns -isnot [string] -or $Profile.Dns -cnotin 'Keep','Https','Auto') { throw 'Неизвестный режим DNS.' }
+    if ($Profile.ExclusionsPolicy -isnot [string] -or $Profile.ExclusionsPolicy -cnotin 'ask','block','allow') { throw 'Неизвестный режим исключений.' }
+    $delay = $Profile.CloseAppsDelaySeconds
+    if (($delay -isnot [int] -and $delay -isnot [long]) -or $delay -lt 0 -or $delay -gt 60) { throw 'Задержка закрытия программ должна быть от 0 до 60 секунд.' }
+    if ($Profile.AllowedCountries -isnot [array] -or !$Profile.AllowedCountries.Count -or $Profile.AllowedCountries.Count -gt 250) { throw 'Укажите хотя бы одну разрешенную страну.' }
+    foreach ($country in $Profile.AllowedCountries) {
+        if ($country -isnot [string] -or $country -cnotmatch '\A[A-Z]{2}\z') { throw 'Для каждой страны укажите двухбуквенный код латиницей.' }
+    }
+    if ($Profile.CloseApps -isnot [array] -or $Profile.CloseApps.Count -gt 100) { throw 'Укажите не более 100 программ.' }
+    foreach ($app in $Profile.CloseApps) {
+        if ($app -isnot [string] -or $app -notmatch '\A[\w-][\w.-]{0,99}\z' -or $app -match '\.exe$' -or
+            $app -match $ProtectedApps -or $app -match $NeverClose) { throw 'Проверьте имена программ. Системные процессы, VPN и пути к файлам запрещены.' }
+    }
+    foreach ($key in 'AllowedCountries','CloseApps') {
+        if (@($Profile.$key | Sort-Object -Unique).Count -ne $Profile.$key.Count) { throw 'Уберите повторяющиеся страны или программы.' }
+    }
+}
+
+function Read-ZaslonProfile([string]$Path) {
+    $file = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($file.PSIsContainer -or $file.Extension -ine '.json' -or $file.Length -gt 65536) { throw 'Выберите файл JSON размером до 64 КБ.' }
+    $raw = [IO.File]::ReadAllText($file.FullName, [Text.UTF8Encoding]::new($false,$true))
+    if ($raw -notmatch '^\s*\{') { throw 'В файле нет профиля Заслона.' }
+    try { $profile = ConvertFrom-Json -InputObject $raw -ErrorAction Stop } catch { throw 'Не удалось прочитать JSON. Настройки не изменены.' }
+    Assert-ZaslonProfile $profile
+    $profile
+}
+
+function Write-ZaslonProfile([string]$Path,$Profile) {
+    Assert-ZaslonProfile $Profile
+    if ([IO.Path]::GetExtension($Path) -ine '.json' -or $Path -match ':[^\\/]*:|[^\\/](:)(?![\\/])') { throw 'Выберите новый файл с расширением .json.' }
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($Profile | ConvertTo-Json -Depth 4))
+    if ([IO.File]::Exists($Path)) { throw 'Файл уже существует. Выберите другое имя.' }
+    $file = [IO.File]::Open($Path,'CreateNew','Write','None')
+    try { $file.Write($bytes,0,$bytes.Length) } finally { $file.Dispose() }
+}
+
+function Merge-ZaslonProfile($Current,$Profile) {
+    Assert-ZaslonProfile $Profile
+    $copy = $Current.PSObject.Copy()
+    foreach ($key in $profileKeys) { $copy.$key = $Profile.$key }
+    $copy
+}
+
+function Write-ZaslonConfig([string]$Path,[string]$Expected,$Settings,[string]$Backup) {
+    $temp = "$Path.$([guid]::NewGuid()).tmp"
+    try {
+        [IO.File]::WriteAllText($temp, ($Settings | ConvertTo-Json -Depth 6), [Text.Encoding]::UTF8)
+        if ((Get-FileHash -LiteralPath $Path).Hash -ne $Expected) { throw 'Настройки изменились на диске. Перезапустите Заслон и повторите попытку.' }
+        if ($Backup) { [IO.File]::Replace($temp,$Path,$Backup) }
+        else { [IO.File]::Replace($temp,$Path,[NullString]::Value) }
+        (Get-FileHash -LiteralPath $Path).Hash
+    } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+}
+
 # Файлы программы: их ставит установщик и обновляет само приложение.
 $AppFiles = @('zaslon.ps1', 'zaslon-core.ps1', 'zaslon-ui.xaml', 'zaslon-flyout.xaml', 'release-key.xml', 'update.ps1', 'CHANGELOG.md',
     'zaslon-dns.ps1', 'install.ps1', 'install.cmd', 'off.cmd', 'uninstall.cmd')

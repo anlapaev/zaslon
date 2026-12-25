@@ -2,6 +2,9 @@
 incoming/
 backup/
 state.json
+config.previous.json
+config.json.*.tmp
+setup.pending
 dns-restore.json
 dns-restore.json.*.tmp
 dns-watch.json

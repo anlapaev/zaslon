@@ -98,6 +98,7 @@ New-Item -ItemType Directory -Path $Target -Force | Out-Null
 # При обновлении из самой папки установки копировать нечего.
 if ($PSScriptRoot -ne $Target) {
     $targetConfig = Join-Path $Target 'config.json'
+    $firstInstall = !(Test-Path -LiteralPath $targetConfig)
     foreach ($file in $Files) {
         # Настройки, сделанные в окне Заслона, при обновлении не теряются.
         if ($file -eq 'config.json' -and (Test-Path $targetConfig)) { continue }
@@ -112,6 +113,7 @@ if ($PSScriptRoot -ne $Target) {
         }
     }
     $current | ConvertTo-Json -Depth 4 | Set-Content -Path $targetConfig -Encoding UTF8
+    if ($firstInstall) { [IO.File]::WriteAllText((Join-Path $Target 'setup.pending'),'1') }
 }
 # Откуда брать новые версии: папка разработчика (-Dev) или GitHub с проверкой подписи.
 # Без ключей прежний выбор сохраняется: повторная установка не меняет источник обновлений.
