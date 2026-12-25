@@ -1132,7 +1132,7 @@ function Step-CountryCheck {
         if (-not $sources.Count) { return }
         if ($Mock) {
             Complete-CountryCheck @($sources | ForEach-Object {
-                    @{ Name = $_.Name; Primary = [bool]$_.Primary; Country = $(if ($_.Primary) { $demo.Country } else { $demo.OtherCountry }) } })
+                    @{ Name = $_.Name; Primary = [bool]$_.Primary; Country = $(if ($demo.CountryQuiet) { $null } elseif ($_.Primary) { $demo.Country } else { $demo.OtherCountry }) } })
         }
         else { $run.Pending = @($sources | ForEach-Object { @{ Source = $_; Process = Start-Curl "-s -m 4 `"$($_.Url)`"" } }) }
     }
@@ -3347,6 +3347,7 @@ $run.SourceDir = if ($UpdateSource) { $UpdateSource }
     else { '' }
 # Без папки разработчика обновления приходят по воздуху; первая проверка – через минуту.
 $run.OtaMode = -not $Mock -and -not $run.SourceDir -and [bool]$Config.UpdateRepo
+$run.Apps.Async = -not $Mock   # медленные вызовы Windows – в фоне, такт окна их не ждет
 $run.NextOta = (Get-Date).AddMinutes(1)
 if ($configMigrated) { Save-Config }
 Read-UpdateResult
@@ -3413,6 +3414,7 @@ if ($SelfTest) {
     function Get-DemoLockCount { @($demo.Rules | Where-Object { $_.Grouping -eq $LockGroup }).Count }
     # Обычная длительность такта: медиана последних пяти, разовая перестройка правил ее не сдвигает.
     # Порог 500 мс: прежний перебор исключений стоил секунды, а занятый компьютер дает до 300 мс.
+    function Get-CountryCloseCount { @($run.Events | Where-Object { "$($_.Text)" -match 'Страна не подтверждена' }).Count }
     # Выдуманный репозиторий для проверки обновления по воздуху: та же раскладка, что на GitHub.
     function Start-DemoOta {
         $script:DemoRepo = Join-Path ([IO.Path]::GetTempPath()) "zaslon-ota-repo-$PID"
@@ -3566,6 +3568,20 @@ if ($SelfTest) {
         # 8б2. прокси раздает сама сеть (автоопределение, гостиничный Wi-Fi) – та же дыра
         @{ Expect = 'Broken'; Check = { (@($facts.Problems) -join ';') -match 'раздает прокси \(10\.0\.0\.5\)' }
             Do = { $demo.AutoProxy = ''; $run.NextProxy = Get-Date } }
+        # 8д. сон: после перерыва в тактах 30 секунд на подтверждение страны отсчитываются заново,
+        # программы сразу не закрываются (раньше отсчет шел от подтверждения многочасовой давности)
+        # В демо страна подтверждается мгновенно, а настоящий сервер отвечает через секунды: на время сценария
+        # серверы молчат, иначе старый отсчет не успел бы сработать и ошибку было бы не видно.
+        @{ Expect = 'Protected'; Do = { $script:CountryCloses = Get-CountryCloseCount; $demo.CountryQuiet = $true
+                $run.LastTick = (Get-Date).AddMinutes(-30); $run.CountrySince = (Get-Date).AddHours(-3) } }
+        @{ Expect = 'Protected'; Check = { -not $facts.CountryHold -and (Get-CountryCloseCount) -eq $script:CountryCloses }
+            Do = { $demo.CountryQuiet = $false; $counter.Failures = 0; $run.NextCountry = Get-Date; $Config.CloseAppsOnVpnDrop = $false; $demo.WifiUp = $false } }
+        # 8е. нет связи дольше 30 секунд, закрытие по обрыву выключено: по стране программы тоже не закрываются
+        @{ Expect = 'Closed'; Do = { $run.CountrySince = (Get-Date).AddSeconds(-40) } }
+        @{ Expect = 'Closed'; Check = { -not $facts.CountryHold -and (Get-CountryCloseCount) -eq $script:CountryCloses }
+            Do = { $Config.CloseAppsOnVpnDrop = $true; $demo.WifiUp = $true } }
+        @{ Expect = 'Protected'; Do = { $run.NextCountry = Get-Date } }
+        @{ Expect = 'Protected'; Do = { } }
         # 8г. панель у часов повторяет главную и открывает Claude той же кнопкой
         @{ Expect = 'Protected'; Do = { Show-Flyout } }
         @{ Expect = 'Protected'; Check = { $flyout.IsVisible -and $fly.FlyTitle.Text -eq $ui.HeroTitle.Text -and $fly.FlyCountry.Text -eq $ui.CountryTitle.Text -and
