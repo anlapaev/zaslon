@@ -494,7 +494,26 @@ function Get-LeakVerdict([object[]]$Probes) {
         elseif ($complete -and !@($controls | Where-Object Outcome -ne 'Answered').Count) { 'Proven' }
         elseif ($complete -and !@($controls | Where-Object Outcome -ne 'Denied').Count) { 'Masked' }
         else { 'Unknown' }
-    @{ Found = $found; Proof = $proof; Denied = $denied; Total = $tests.Count }
+    # Контроль через роутер уточняет источник запрета. Он не проверяет выход в интернет.
+    $controlOnly = $complete -and $proof -eq 'Unknown' -and
+        !@($controls | Where-Object { $_.Outcome -notin 'Denied','Answered','Silent' }).Count
+    $reason = if ($found.Count) { "Ответ вне VPN · $($found -join ', ')" }
+        elseif ($controlOnly) {
+            if (@($controls | Where-Object Outcome -eq 'Silent').Count) { 'Роутер не ответил. Все попытки обхода заблокированы.' }
+            else { 'Ответы роутеров различаются. Все попытки обхода заблокированы.' }
+        }
+        elseif ($proof -eq 'Unknown') {
+            $missing = @(foreach ($p in $tests) {
+                if ($p.Outcome -ne 'Denied') { if ($p.Kind) { $p.Kind } else { $p.Type } }
+            })
+            foreach ($type in 'Tcp','Udp') {
+                if (!@($wan | Where-Object Type -eq $type).Count) { $missing += $type.ToUpperInvariant() }
+            }
+            if (!$controls.Count) { $missing += 'контрольное подключение' }
+            if ($missing.Count) { "Нет подтверждения блокировки · $(($missing | Sort-Object -Unique) -join ', ')" }
+            else { 'Не удалось проверить контрольное подключение' }
+        }
+    @{ Found=$found; Proof=$proof; Denied=$denied; Total=$tests.Count; ControlOnly=$controlOnly; Reason=$reason }
 }
 
 # --- страна по нескольким независимым источникам ------------------------------------

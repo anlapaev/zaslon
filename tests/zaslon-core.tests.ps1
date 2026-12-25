@@ -348,5 +348,6 @@ Assert-Equal 'respect disabled switch' $facts.CountryHold $false
 . (Join-Path $PSScriptRoot 'zaslon-dns.tests.ps1')
 . (Join-Path $PSScriptRoot 'zaslon-profile.tests.ps1')
 . (Join-Path $PSScriptRoot 'zaslon-apps.tests.ps1')
+. (Join-Path $PSScriptRoot 'zaslon-probes.tests.ps1')
 "checks: $script:total, failed: $script:failed"
 if ($script:failed) { exit 1 }

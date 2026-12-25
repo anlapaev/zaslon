@@ -27,7 +27,7 @@ param(
     [string]$UpdateSource = ''                 # откуда брать обновления (по умолчанию из source.txt)
 )
 
-$AppVersion = '3.17'
+$AppVersion = '3.17.1'
 
 $ErrorActionPreference = 'Stop'
 if ($SelfTest) { $Mock = $true }
@@ -143,7 +143,7 @@ function Get-DemoNetwork {
 function Get-Network { if ($Mock) { Get-DemoNetwork } else { Get-RealNetwork } }
 
 function Get-NetworkFingerprint([object[]]$Net) {
-    @(foreach ($nic in $Net) { "$($nic.Name):$($nic.Index):$($nic.Up):$($nic.IPv4 -join ','):$($nic.IPv6 -join ','):$($nic.Gateway -join ',')" }) -join ';'
+    @(foreach ($nic in ($Net | Sort-Object { $_.Index },{ $_.Name })) { "$($nic.Name):$($nic.Index):$($nic.Up):$($nic.IPv4 -join ','):$($nic.IPv6 -join ','):$($nic.Gateway -join ',')" }) -join ';'
 }
 
 function Get-PhysicalNic([object[]]$Net) {
@@ -458,7 +458,7 @@ function Write-ZaslonLog([string]$Message) {
     elseif ($Config.KeepLog) { try { Add-Content -Path $LogFile -Value $line -Encoding UTF8 } catch { } }
 }
 
-function Show-Note([string]$Title, [string]$Text, [string]$Kind = 'Info') {
+function Show-Note([string]$Title, [string]$Text, [string]$Kind = 'Info', [switch]$Quiet) {
     if ($Mock) { $Title = "ДЕМО. $Title" }
     $run.Notes.Add("$Title | $Text")
     if ($run.Notes.Count -gt 300) { $run.Notes.RemoveRange(0, 100) }
@@ -466,7 +466,7 @@ function Show-Note([string]$Title, [string]$Text, [string]$Kind = 'Info') {
     if ($run.Events.Count -gt 50) { $run.Events.RemoveAt(0) }
     $run.EventsChanged = $true
     Write-ZaslonLog "$Title | $Text"
-    if ($script:tray -and -not $SelfTest) { $script:tray.ShowBalloonTip(6000, $Title, $Text, $Kind) }
+    if (!$Quiet -and $script:tray -and -not $SelfTest) { $script:tray.ShowBalloonTip(6000, $Title, $Text, $Kind) }
 }
 
 # --- проверки ---------------------------------------------------------------
@@ -912,19 +912,31 @@ function Complete-LeakTest([hashtable]$Verdict) {
     $first = $found.Count -gt 0 -and $run.LeakFound.Count -eq 0
     $run.LeakFound = $found
     $run.LeakAt = Get-Date
-    $run.LeakDue = (Get-Date).AddSeconds($Config.LeakTestSeconds)
+    $previous=$run.LeakStats
     $run.LeakStats = $Verdict
+    $delay=$Config.LeakTestSeconds
+    if ($Verdict.Proof -eq 'Unknown') {
+        if ($previous.Reason -ne $Verdict.Reason) { $run.LeakRetries=0 }
+        $run.LeakRetries++
+        if ($run.LeakRetries -le 2) { $delay=1 }
+        elseif (!$Verdict.ControlOnly) { $delay=[math]::Min(3,[int]$delay) }
+    } else { $run.LeakRetries=0 }
+    $run.LeakDue=$run.LeakAt.AddSeconds($delay)
     if ($Verdict.Proof -eq 'Proven') { $run.LeakProvenAt = Get-Date }
     # В журнал – каждая смена итога, чтобы история проверок не терялась.
-    if ($Verdict.Proof -ne $run.LeakProof) {
+    if ($Verdict.Proof -ne $run.LeakProof -or $previous.Reason -ne $Verdict.Reason) {
         $run.LeakProof = $Verdict.Proof
         $text = switch ($Verdict.Proof) {
             'Proven' { "правила Заслона подтверждены: отбито $($Verdict.Denied) из $($Verdict.Total)" }
             'Masked' { 'контрольное подключение заблокировано, источник блокировки неизвестен' }
             'Leak' { "утечка: $($found -join ', ')" }
-            default { 'явных доказательств нет' }
+            default { "$($Verdict.Reason) Повтор через $delay с." }
         }
-        Write-ZaslonLog "Проверка утечек | $text"
+        if ($Verdict.Proof -eq 'Unknown') {
+            Show-Note 'Повторная проверка утечек' $text $(if ($Verdict.ControlOnly) { 'Info' } else { 'Warning' }) -Quiet
+        } elseif ($previous.Proof -eq 'Unknown' -and !$found.Count) {
+            Show-Note 'Проверка завершена' $text -Quiet
+        } else { Write-ZaslonLog "Проверка утечек | $text" }
     }
     if ($first) {
         Show-Note 'Утечка!' "Мимо VPN проходит: $($found -join ', '). Пересоздаю правила." 'Error'
@@ -937,7 +949,7 @@ function Complete-LeakTest([hashtable]$Verdict) {
             $text = switch ($Verdict.Proof) {
                 'Proven' { "Брандмауэр отбил $($Verdict.Denied) из $($Verdict.Total) попыток, а домашняя сеть доступна: держат правила Заслона." }
                 'Masked' { 'Контрольное подключение заблокировано. Нельзя отделить действие Заслона от других ограничений.' }
-                default { "Подтверждено блокировок: $($Verdict.Denied) из $($Verdict.Total). Остальные результаты требуют проверки." }
+                default { "$($Verdict.Reason) Повтор через $delay с." }
             }
             Show-Note $(if ($Verdict.Proof -eq 'Proven') { 'Проверка пройдена' } else { 'Проверка не дала полного ответа' }) $text
         }
@@ -1344,15 +1356,19 @@ function Get-StatusView {
     switch ($state) {
         'Protected' {
             $bypassCount = @($run.ActiveBypass).Count
-            $text = if ($bypassCount) { 'Для программ под защитой исключения VPN не действуют. Другие программы могут использовать исключения.' }
-                else { 'Соединение через VPN работает. Состояние правил для программ показано ниже.' }
+            $text = if ($bypassCount) { 'Исключения VPN действуют только вне строгого режима.' }
+                else { 'Соединение через VPN работает. Правила Windows проверены.' }
+            $guard=$run.Apps
+            if ($guard.Shared) { $text="Только наблюдение за общими процессами · $($guard.Shared). Подробности в журнале." }
             $view += @{ Color = $palette.Green; Mark = $marks.Check; Title = 'Защита работает'; Text = $text }
-            if (!$Mock -and ($run.Apps.Hold -or $run.Apps.Missing.Count -or $run.Apps.Alerts.Count -or $run.Apps.Shared)) {
+            if ($guard.Hold -or $guard.Error -or $guard.Missing.Count -or $guard.Alerts.Count) {
                 $view.Color=$palette.Orange
                 $view.Mark=$marks.Bang
-                $view.Title=if ($run.Apps.Hold) { 'Доступ программ ограничен' } else { 'VPN подключен' }
-                $view.Text=if ($run.Apps.Hold) { $run.Apps.Hold } elseif ($run.Apps.Missing.Count) { 'Для части программ не найден исполняемый файл.' }
-                    else { 'Файлы приложений под защитой. Общие дочерние процессы доступны только для наблюдения.' }
+                $view.Title=if ($guard.Error) { 'Ошибка проверки правил' }
+                    elseif ($guard.Hold) { 'Доступ программ закрыт' } else { 'Проверьте программы' }
+                $view.Text=if ($guard.Error) { $guard.Error } elseif ($guard.Hold) { $guard.Hold }
+                    elseif ($guard.Alerts.Count) { $guard.Alerts -join ', ' }
+                    else { "Не найден файл · $($guard.Missing -join ', ')" }
             }
             if (Test-ClaudeReady) { $view.Primary = @{ Text = 'Открыть Claude'; Action = 'OpenClaude' } }
         }
@@ -2269,14 +2285,17 @@ function Update-MainPage {
     # утечки
     if ($facts.Paused) { Set-Row 'Leak' 'muted' 'Утечки не проверяются' 'защита выключена режимом' }
     elseif ($run.LeakFound.Count) { Set-Row 'Leak' 'bad' "Утечка: $($run.LeakFound -join ', ')" "Заслон пересоздает правила · $(Format-Ago $run.LeakAt)" }
-    elseif ($run.LeakJob) { Set-Row 'Leak' 'muted' 'Проверяю утечки…' 'пробую выйти в сеть мимо VPN' }
+    elseif ($run.LeakJob -and $run.LeakProof -ne 'Unknown') { Set-Row 'Leak' 'muted' 'Проверяю утечки…' 'проверка TCP и UDP вне туннеля' }
     elseif ($run.LeakAt -eq $never) { Set-Row 'Leak' 'muted' 'Утечки еще не проверялись' "проверка каждые $($Config.LeakTestSeconds) с" }
     else {
         $stats = $run.LeakStats
         switch ($run.LeakProof) {
             'Proven' { Set-Row 'Leak' 'ok' 'Проверенные подключения запрещены' "$(Format-Ago $run.LeakAt) · TCP и UDP: $($stats.Denied) из $($stats.Total)" }
-            'Masked' { Set-Row 'Leak' 'warn' 'Проверка ограничена' 'контрольное подключение заблокировано' }
-            default { Set-Row 'Leak' 'warn' 'Недостаточно данных' "$(Format-Ago $run.LeakAt) · подтверждено блокировок: $($stats.Denied) из $($stats.Total)" }
+            'Masked' { Set-Row 'Leak' 'ok' 'Попытки обхода заблокированы' 'Источник блокировки определить не удалось' }
+            default {
+                $title=if ($stats.ControlOnly) { 'Попытки обхода заблокированы' } else { 'Проверяю блокировку повторно' }
+                Set-Row 'Leak' $(if ($stats.ControlOnly) { 'ok' } else { 'warn' }) $title $stats.Reason
+            }
         }
     }
     $ui.LeakCheck.IsEnabled = $facts.LockOk -and -not $facts.Paused -and -not $run.LeakJob
@@ -2290,7 +2309,7 @@ function Update-MainPage {
     else {
         $detail = if ($guard.Shared) { "Правил $($guard.Count) · только наблюдение за процессами: $($guard.Shared)" }
                   else { "Правил $($guard.Count) · дочерних процессов $($guard.Children)" }
-        Set-Row 'Strict' $(if ($guard.Shared) { 'warn' } else { 'ok' }) 'Строгий режим программ' $detail 'Правила действуют для файлов и пакетов. Общие дочерние процессы проверяются отдельно.'
+        Set-Row 'Strict' 'ok' 'Строгий режим программ' $detail 'Правила действуют для файлов и пакетов. Общие дочерние процессы проверяются отдельно.'
     }
     # правила и брандмауэр
     $firewallIssue = @($facts.Problems | Where-Object { $_ -match 'брандмауэр|политик' })
@@ -2356,7 +2375,7 @@ function Update-LogPage {
         , @('Только наблюдение', $(if ($run.Apps.SharedNames) { $run.Apps.SharedNames -join ', ' } else { 'Нет общих процессов' }))
         , @('Сокеты вне VPN', $(if ($run.Apps.Alerts.Count) { $run.Apps.Alerts -join ', ' } else { 'Не обнаружены при опросе' }))
         , @('Файлы не найдены', $(if ($run.Apps.Missing) { $run.Apps.Missing -join ', ' } else { 'Нет пропусков' }))
-        , @('Утечки', "$(switch ($run.LeakProof) { 'Proven' { 'пробы заблокированы' } 'Masked' { 'источник блокировки неизвестен' } 'Leak' { 'НАЙДЕНА' } default { 'недостаточно данных' } }) · $(Format-Ago $run.LeakAt)")
+        , @('Утечки', "$(switch ($run.LeakProof) { 'Proven' { 'пробы заблокированы' } 'Masked' { 'пробы заблокированы, источник неизвестен' } 'Leak' { 'Ответ вне VPN' } 'Unknown' { $run.LeakStats.Reason } default { 'ожидается проверка' } }) · $(Format-Ago $run.LeakAt)")
         , @('Без VPN правила держат', $(if ($run.LeakProvenAt -ne $never) { Format-Ago $run.LeakProvenAt } else { 'еще не проверено' }))
         , @('Правила сверены', (Format-Ago $run.RulesAt))
         , @('Связь', "$(if ($facts.Online) { 'есть' } else { 'нет' }) · $(Format-Ago $run.PulseAt)")
@@ -3210,7 +3229,8 @@ function Invoke-Tick {
     if ($changed) {
         Stop-Pulse
         Stop-LeakTest
-        Close-AppNetwork 'Сеть изменилась'
+        if (!$run.LastFp) { $run.LinkVerified=$false }
+        else { Close-AppNetwork $(if ($gap) { 'Перерыв в работе или изменение времени' } else { 'Сеть изменилась' }) }
         $run.NextPolicy=$now
         $run.LastFp = $fingerprint
         Stop-CountryCheck
@@ -3322,7 +3342,7 @@ $timer.add_Tick({
     try { $script:fwSnap = $null; $script:inTick = $true; Invoke-Tick }
     catch {
         $run.Apps.Error=$_.Exception.Message
-        try { Close-AppNetwork 'Сбой проверки' } catch { $run.Apps.Error=$_.Exception.Message }
+        try { Close-AppNetwork "Сбой проверки. $($run.Apps.Error)" } catch { $run.Apps.Error=$_.Exception.Message }
         $script:fw = $null   # брандмауэр мог перезапуститься
         $message = $_.Exception.Message
         Write-ZaslonLog "Сбой проверки | $message"

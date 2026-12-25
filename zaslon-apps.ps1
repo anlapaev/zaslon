@@ -30,12 +30,27 @@ function Get-BlockedSources([string[]]$Tunnel) {
 
 function Get-AppHold($Run,$Facts,$Settings,[datetime]$Now) {
     if ($Run.Mode -ne 'Protect' -or $Facts.Paused) { return 'Общая защита приостановлена' }
-    if ($Run.Travel -or $Facts.Foreign -or $Facts.CountryHold) { return 'Ограничение по стране или режим поездки' }
-    if (!$Facts.VpnUp -or !$Facts.Online -or !$Run.Tunnel.Count) { return 'Нет связи через VPN' }
-    if (!$Facts.LockOk -or $Facts.Problems.Count -or $Run.LeakFound.Count) { return 'Проверьте защиту сети' }
-    if (!$Run.LinkVerified -or !$Run.PulseAt -or ($Now-$Run.PulseAt).TotalSeconds -gt (2*$Settings.PulseSeconds+6)) { return 'Проверяю связь через VPN' }
+    if ($Run.Travel) { return 'Включен режим поездки' }
+    if ($Facts.Foreign) { return 'Страна не входит в список разрешенных' }
+    if ($Facts.CountryHold) { return 'Страна не подтверждена за 30 секунд' }
+    if (!$Facts.VpnUp) { return 'Адаптер VPN отключен' }
+    if (!$Run.Tunnel.Count) { return 'Нет адреса туннеля VPN' }
+    if (!$Facts.Online) { return 'Нет связи через VPN' }
+    if ($Run.LeakFound.Count) { return "Ответ вне VPN · $($Run.LeakFound -join ', ')" }
+    if ($Facts.Problems.Count) { return $Facts.Problems -join '. ' }
+    if (!$Facts.LockOk) { return 'Правила брандмауэра не подтверждены' }
+    if (!$Run.LinkVerified) { return 'Жду ответа через VPN' }
+    if (!$Run.PulseAt -or ($Now-$Run.PulseAt).TotalSeconds -gt (2*$Settings.PulseSeconds+6)) { return 'Устарела проверка связи через VPN' }
     if ($Settings.CheckCountry -and (!$Run.CountryOkAt -or ($Now-$Run.CountryOkAt).TotalSeconds -ge 30)) { return 'Жду подтверждения страны' }
-    if ($Run.LeakProof -notin 'Proven','Masked' -or !$Run.LeakAt -or ($Now-$Run.LeakAt).TotalSeconds -gt (2*$Settings.LeakTestSeconds+10)) { return 'Жду проверки утечек' }
+    if (!$Run.LeakProof) { return 'Жду первой проверки утечек в этой сети' }
+    if (!$Run.LeakAt -or ($Now-$Run.LeakAt).TotalSeconds -gt (2*$Settings.LeakTestSeconds+10)) { return 'Устарела проверка утечек' }
+    if ($Run.LeakProof -eq 'Unknown') {
+        if ($Run.LeakStats.ControlOnly -and $Run.LeakStats.Proof -eq 'Unknown' -and
+            $Run.LeakStats.Total -ge 2 -and $Run.LeakStats.Denied -eq $Run.LeakStats.Total) { return '' }
+        if ($Run.LeakStats.Reason) { return $Run.LeakStats.Reason }
+        return 'Нет подтверждения блокировки'
+    }
+    if ($Run.LeakProof -notin 'Proven','Masked') { return 'Проверка утечек не пройдена' }
     ''
 }
 
@@ -316,16 +331,32 @@ function Set-AppBarrier($State,[string]$Sources) {
     if ($State.Changed -or $existing.Count -ne $State.Count) { $script:fwSnap=$null }
 }
 
+function Set-AppHoldReason($Guard,[string]$Reason) {
+    if ($Guard.Hold -eq $Reason -and !$Guard.Error) { return }
+    if ($Reason) {
+        if (!$Guard.Hold -or !$Guard.Since) { $Guard.Since=Get-Date }
+        Show-Note 'Сеть программ закрыта' $Reason 'Warning' -Quiet
+    } else {
+        $elapsed=if ($Guard.Since) { " Блокировка длилась $([int]((Get-Date)-$Guard.Since).TotalSeconds) с." }
+        Show-Note 'Доступ программ восстановлен' "Разрешена связь через VPN.$elapsed" -Quiet
+        $Guard.Since=$null
+    }
+    $Guard.Hold=$Reason
+}
 function Close-AppNetwork([string]$Reason) {
     if ($Mock) { return }
     $guard=$run.Apps
-    $guard.Hold=$Reason
     $run.LinkVerified=$false
     $run.CountryOkAt=[datetime]::MinValue
     $run.LeakProof=''
+    $run.LeakStats=$null
+    $run.LeakAt=[datetime]::MinValue
+    $run.LeakRetries=0
+    $run.LeakDue=Get-Date
     $guard.CheckAt=[datetime]::MinValue
     $script:fwSnap=$null
     Set-AppBarrier $guard '*'
+    Set-AppHoldReason $guard $Reason
 }
 
 function Update-AppProtection {
@@ -351,17 +382,14 @@ function Update-AppProtection {
         Show-Note 'Обнаружен адрес вне VPN' ($alerts -join ', ') 'Warning'
     }
     $guard.Alerts=$alerts
-    if ($alerts.Count) { $hold='Сокет вне VPN. Проверьте журнал' }
+    if ($alerts.Count) { $hold="Сокет вне VPN · $($alerts -join ', ')" }
     $sources=if ($hold) { '*' } else { Get-BlockedSources $run.Tunnel }
     $old=$guard.Sources
     Set-AppBarrier $guard $sources
     if ($old -eq $sources -and $guard.Changed) {
         Write-ZaslonLog "Программы | добавлено или восстановлено правил: $($guard.Changed)"
     }
-    if ($hold -ne $guard.Hold -or $guard.Error) {
-        Write-ZaslonLog ("Программы | " + $(if ($hold) { $hold } else { 'Доступ через VPN. Правила Windows проверены.' }))
-    }
-    $guard.Hold=$hold
+    Set-AppHoldReason $guard $hold
     $guard.Error=''
 }
 
