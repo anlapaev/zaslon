@@ -27,7 +27,7 @@ param(
     [string]$UpdateSource = ''                 # откуда брать обновления (по умолчанию из source.txt)
 )
 
-$AppVersion = '3.17.13'
+$AppVersion = '3.17.14'
 
 $ErrorActionPreference = 'Stop'
 if ($SelfTest) { $Mock = $true }
@@ -466,6 +466,7 @@ $run = @{
     Warnings = @(); ProxyOther = @(); ProxyLan = @(); NextProxy = Get-Date; PacUrl = ''; AutoProxyJob = $null; AutoProxies = @(); AutoProxyLan = @(); AutoProxyAt = $null; NextAutoProxy = Get-Date; ClaudeIps = @(); NextClaudeResolve = Get-Date
     CountryOkAt = [datetime]::MinValue; ClaudeClosed = $false; ClaudeAppId = $null; NextClaudeCheck = Get-Date; ClaudeRunning = $true
     Programs = $null; ProgramsAt = [datetime]::MinValue; RunningApps = @(); RunningAt = [datetime]::MinValue
+    AwakeAt = 0L; Lag = 0.0; PolicyPending = -not $Mock; PolicyAt = Get-Date; PolicyAsked = [datetime]::MinValue; PolicySince = [datetime]::MinValue
     LeakDoubt = $false; DnsHoleJob = $null; DnsHoles = @(); NextDnsHole = Get-Date
     InstalledHash = ''; SourceDir = ''; Update = $null; NextUpdateCheck = Get-Date; NextHeartbeat = Get-Date
 }
@@ -511,28 +512,7 @@ function Get-FirewallProblem {
     if ($off.Count -gt 0) { $problems += 'брандмауэр Windows выключен' }
 
     # Групповая политика может отключить свои правила компьютера или исключить сеть.
-    if ((Get-Date) -ge $run.NextPolicy) {
-        $policy = @()
-        try { $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop) }
-        catch {
-            if (!(Test-PolicyReadFailure $_ 'Get-NetFirewallProfile') -or $run.Policy.Count) {
-                throw 'Windows не подтвердила состояние сетевых профилей.'
-            }
-            try { Assert-LocalPolicy (Get-Fw) $AppGroup }
-            catch { throw 'Не удалось проверить профили брандмауэра. Повторяю проверку.' }
-            $profiles = $null
-        }
-        if ($null -ne $profiles -and ($profiles.Count -ne 3 -or 'Domain' -notin $profiles.Name -or
-            'Private' -notin $profiles.Name -or 'Public' -notin $profiles.Name)) { throw 'Windows вернула не все сетевые профили.' }
-        foreach ($fwProfile in $profiles) {
-            if ("$($fwProfile.Enabled)" -ne 'True') { $policy += 'брандмауэр Windows выключен' }
-            if ("$($fwProfile.AllowLocalFirewallRules)" -ne 'True') { $policy += 'групповая политика отключает правила Заслона' }
-            $excluded = @($fwProfile.DisabledInterfaceAliases | Where-Object { $_ -and "$_" -ne 'NotConfigured' })
-            if ($excluded.Count -gt 0) { $policy += "брандмауэр не действует на: $($excluded -join ', ')" }
-        }
-        $run.Policy = @($policy | Sort-Object -Unique)
-        $run.NextPolicy = (Get-Date).AddSeconds(10)
-    }
+    Step-FirewallProfiles $run (Get-Date)
     $problems + $run.Policy
 }
 
@@ -1243,6 +1223,7 @@ function Stop-Pulse {
 }
 
 function Complete-Pulse([bool]$Alive) {
+    if ($Alive) { $run.Lag = 0.0 }
     $run.LinkVerified = $Alive -and $facts.VpnUp -and !$facts.Paused
     $was = $facts.Online
     $facts.Online = Step-Online $run.Pulse $Alive $(if ($Mock) { 1 } else { 2 })
@@ -3402,15 +3383,19 @@ function Invoke-Tick {
     # Сеть сменилась: проверяем все сразу, не дожидаясь расписания.
     $run.Net = @(Get-Network)
     $fingerprint = Get-NetworkFingerprint $run.Net
-    $gap = Test-TickGap $run.LastTick $now $run.Apps.RuleTicks
+    $awake = if ($Mock) { 0L } else { [Zaslon.AppReader]::AwakeTicks() }
+    $gap = Test-TickGap $run.LastTick $now $run.Apps.RuleTicks $(if ($awake -and $run.AwakeAt) { $awake - $run.AwakeAt } else { -1 })
+    if (!$gap -and !$Mock) { $gap = -not (Add-TickLag $run $now) }
+    if ($gap) { $run.Lag = 0.0 }
     $run.Apps.RuleTicks=0L
     $changed = $fingerprint -ne $run.LastFp -or $gap
     if ($changed) {
         Stop-Pulse
         Stop-LeakTest
         if (!$run.LastFp) { $run.LinkVerified=$false }
-        else { Close-AppNetwork $(if ($gap) { 'Перерыв в работе или изменение времени' } else { 'Сеть изменилась' }) }
+        else { Close-AppNetwork $(if ($gap) { 'Компьютер спал, время изменилось или Заслон долго не отвечал' } else { 'Сеть изменилась' }) }
         $run.NextPolicy=$now
+        if (!$Mock) { $run.PolicyPending=$true; $run.PolicySince=$now; $run.PolicyAt=$now }
         $run.DnsHoles=@(); $run.NextDnsHole=$now.AddSeconds(5)
         $run.LastFp = $fingerprint
         Stop-CountryCheck
@@ -3449,6 +3434,7 @@ function Invoke-Tick {
     if ($waiting -and $run.WaitingSince -eq [datetime]::MinValue) { $run.WaitingSince = $now; $run.Day.Drops++ }
     if (($waiting -or $facts.Foreign) -and $run.LastTick) { $run.Day.ClosedSeconds += ($now - $run.LastTick).TotalSeconds }
     $run.LastTick = $now
+    $run.AwakeAt = $awake
     $dropClose = $waiting -and $Config.CloseAppsOnVpnDrop -and
         ($now - $run.WaitingSince).TotalSeconds -ge $(if ($Mock) { 0 } else { $Config.CloseAppsDelaySeconds })
     Step-CountryCheck
@@ -3502,7 +3488,7 @@ function Invoke-Tick {
     }
     Update-DnsWatch $now $changed
     $run.TickMs.Add($watch.Elapsed.TotalMilliseconds)
-    # Перерыв до следующего такта считается без времени работы этого такта (netsh, проверки):
+    # Время до следующего такта считается без времени работы этого такта (netsh, проверки):
     # иначе медленный такт приняли бы за сон и закрыли сеть программам.
     $run.Apps.RuleTicks = [math]::Max([long]$run.Apps.RuleTicks, $watch.Elapsed.Ticks)
     if ($run.TickMs.Count -gt 20) { $run.TickMs.RemoveAt(0) }
@@ -3524,6 +3510,9 @@ Set-Tab 'Main'
 $timer = New-Object System.Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromSeconds(1)
 $timer.add_Tick({
+    $tickWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $tickStart = Get-Date
+    $tickAwake = if ($Mock) { 0L } else { [Zaslon.AppReader]::AwakeTicks() }
     try { $script:fwSnap = $null; $script:inTick = $true; Invoke-Tick }
     catch {
         $run.Apps.Error=$_.Exception.Message
@@ -3541,8 +3530,14 @@ $timer.add_Tick({
             Show-Note 'Ошибка Заслона' $message 'Error'
         }
         try { Update-Tray; Update-Ui } catch { }
+        # Такт с ошибкой тоже такт: иначе следующий принял бы его за перерыв и закрыл сеть еще раз.
+        $run.LastTick = $tickStart
+        $run.AwakeAt = $tickAwake
     }
-    finally { $script:inTick = $false; $script:fwSnap = $null }
+    finally {
+        $run.Apps.RuleTicks = [math]::Max([long]$run.Apps.RuleTicks, $tickWatch.Elapsed.Ticks)
+        $script:inTick = $false; $script:fwSnap = $null
+    }
 })
 $timer.Start()
 if (!$Mock -and [IO.File]::Exists($setupMarker)) {

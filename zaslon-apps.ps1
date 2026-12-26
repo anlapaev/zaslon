@@ -44,6 +44,7 @@ function Get-AppHold($Run,$Facts,$Settings,[datetime]$Now) {
     if ($Run.LeakFound.Count) { return "Ответ вне VPN · $($Run.LeakFound -join ', ')" }
     if ($Facts.Problems.Count) { return $Facts.Problems -join '. ' }
     if (!$Facts.LockOk) { return 'Правила брандмауэра не подтверждены' }
+    if ($Run.PolicyPending) { return 'Жду проверки брандмауэра Windows' }
     if (!$Run.LinkVerified) { return 'Жду ответа через VPN' }
     if (!$Run.PulseAt -or ($Now-$Run.PulseAt).TotalSeconds -gt (2*$Settings.PulseSeconds+6)) { return 'Устарела проверка связи через VPN' }
     if ($Settings.CheckCountry -and (!$Run.CountryOkAt -or ($Now-$Run.CountryOkAt).TotalSeconds -ge 30)) { return 'Жду подтверждения страны' }
@@ -87,12 +88,33 @@ function Test-AppRule($Rule,[string]$Id,[int]$Direction,[string]$Sources) {
     $Rule.LocalAddresses -eq $Sources
 }
 
-# RuleTicks – сколько работал прошлый такт: это не сон. Остальная пауза ограничена шестью секундами.
-function Test-TickGap($Last,[datetime]$Now,[long]$RuleTicks) {
+# Awake – сколько за это время компьютер не спал (счетчик Windows стоит во сне). Если он расходится с часами,
+# был сон или перевели время: прежним проверкам верить нельзя. Если сходится, задержался сам Заслон или Windows:
+# правила все это время действовали, и сеть закрывает только перерыв больше минуты.
+# Без счетчика (Awake < 0) прежнее правило: RuleTicks – сколько работал прошлый такт, остальная пауза до 6 с.
+function Test-TickGap($Last,[datetime]$Now,[long]$RuleTicks,[long]$Awake=-1) {
     if (!$Last) { return $false }
     $elapsed=($Now-$Last).Ticks
+    if ($Awake -ge 0) {
+        return $elapsed -lt 0 -or [math]::Abs($elapsed-$Awake) -gt 2*[TimeSpan]::TicksPerSecond -or
+            ($elapsed-$RuleTicks) -gt 60*[TimeSpan]::TicksPerSecond
+    }
     $elapsed -lt 0 -or $RuleTicks -gt ($elapsed+[TimeSpan]::TicksPerMillisecond*50) -or
         ($elapsed-$RuleTicks) -gt 6*[TimeSpan]::TicksPerSecond
+}
+
+# Задержка программы не старит проверки: сдвигаем их время, чтобы они успели повториться. Всего не больше минуты
+# между двумя настоящими ответами через VPN; $false – запас исчерпан, проверки нужно начинать заново.
+function Add-TickLag($Run,[datetime]$Now) {
+    if (!$Run.LastTick) { return $true }
+    $lag=($Now-$Run.LastTick).TotalSeconds-1
+    if ($lag -le 2) { return $true }
+    $Run.Lag+=$lag
+    if ($Run.Lag -gt 60) { return $false }
+    foreach ($key in 'PulseAt','LeakAt','CountryOkAt','CountrySince') {
+        if ($Run[$key] -and $Run[$key] -ne [datetime]::MinValue) { $Run[$key]=$Run[$key].AddSeconds($lag) }
+    }
+    $true
 }
 
 # Снимки процессов и таблиц владельцев сокетов. Командные строки и содержимое пакетов не читаем.
@@ -622,6 +644,50 @@ $policyFunctions=foreach ($fn in 'Test-PolicyReadFailure','Assert-LocalPolicy','
     "function $fn { $((Get-Item Function:\$fn).Definition) }"
 }
 $AppPolicyReader=[scriptblock]::Create('param($Group)' + [Environment]::NewLine + ($policyFunctions -join [Environment]::NewLine) + [Environment]::NewLine + 'Read-AppPolicy $Group')
+
+# Сетевые профили брандмауэра: строки с найденными проблемами. Запрос к Windows бывает быстрым, а бывает
+# и на десятки секунд, поэтому идет в фоне. Known – проблемы, найденные раньше: их снимает только полный ответ.
+$ProfileReader=[scriptblock]::Create('param($Group,$Known)' + [Environment]::NewLine + ($policyFunctions -join [Environment]::NewLine) + [Environment]::NewLine + {
+    try { $profiles=@(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop) }
+    catch {
+        if (!(Test-PolicyReadFailure $_ 'Get-NetFirewallProfile') -or $Known) { throw 'Windows не подтвердила состояние сетевых профилей.' }
+        Assert-LocalPolicy (New-Object -ComObject HNetCfg.FwPolicy2) $Group
+        return
+    }
+    if ($profiles.Count -ne 3 -or 'Domain' -notin $profiles.Name -or 'Private' -notin $profiles.Name -or 'Public' -notin $profiles.Name) {
+        throw 'Windows вернула не все сетевые профили.'
+    }
+    foreach ($item in $profiles) {
+        if ("$($item.Enabled)" -ne 'True') { 'брандмауэр Windows выключен' }
+        if ("$($item.AllowLocalFirewallRules)" -ne 'True') { 'групповая политика отключает правила Заслона' }
+        $excluded=@($item.DisabledInterfaceAliases | Where-Object { $_ -and "$_" -ne 'NotConfigured' })
+        if ($excluded.Count) { "брандмауэр не действует на: $($excluded -join ', ')" }
+    }
+}.ToString())
+
+# Одна неудача еще ничего не значит: повторяем, а сбой сообщаем, если ответа нет больше минуты.
+function Step-FirewallProfiles($Run,[datetime]$Now,[scriptblock]$Reader=$ProfileReader) {
+    # После паузы или долгого перерыва прежний ответ не годится.
+    if (!$Run.PolicyStep -or ($Now-$Run.PolicyStep).TotalSeconds -gt 30) {
+        $Run.PolicyPending=$true
+        $Run.PolicySince=$Run.PolicyAt=$Run.NextPolicy=$Now
+    }
+    $Run.PolicyStep=$Now
+    $done=Receive-AppBackground $Run.Apps 'profiles'
+    if ($done -and !$done.Error) {
+        $Run.Policy=@($done.Items | Sort-Object -Unique)
+        $Run.PolicyAt=$Now
+        # Ответ на вопрос, заданный до смены сети, новую сеть не подтверждает.
+        if ($Run.PolicyAsked -ge $Run.PolicySince) { $Run.PolicyPending=$false }
+        $Run.NextPolicy=if ($Run.PolicyPending) { $Now } else { $Now.AddSeconds(10) }
+    }
+    elseif ($done) { $Run.NextPolicy=$Now.AddSeconds(1) }
+    if (!$Run.Apps.Jobs['profiles'] -and $Now -ge $Run.NextPolicy) {
+        $Run.PolicyAsked=$Now
+        Start-AppBackground $Run.Apps 'profiles' $Reader @($AppGroup,[bool]$Run.Policy.Count)
+    }
+    if (($Now-$Run.PolicyAt).TotalSeconds -gt 60) { throw 'Windows больше минуты не подтверждает состояние брандмауэра.' }
+}
 
 # Записывает правила. В программе работает в отдельном потоке: одна запись занимает 20–35 мс, и сотня записей
 # в потоке окна останавливала проверки VPN. Cancel.Stop прерывает работу между записями.

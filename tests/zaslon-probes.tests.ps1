@@ -23,6 +23,70 @@
     Assert-Equal 'clock rollback' (Test-TickGap $now $now.AddSeconds(-1) $work) $true
     Assert-Equal 'inconsistent timer' (Test-TickGap $now $now.AddSeconds(4) $work) $true
     Assert-Equal 'boundary' (Test-TickGap $now $now.AddSeconds(6) 0) $false
+    # Счетчик бодрствования отличает сон от задержки самой программы
+    $sec=[TimeSpan]::TicksPerSecond
+    Assert-Equal 'awake: usual tick' (Test-TickGap $now $now.AddSeconds(1) 0 $sec) $false
+    Assert-Equal 'awake: stalled program is not sleep' (Test-TickGap $now $now.AddSeconds(21) 0 (21*$sec)) $false
+    Assert-Equal 'awake: too long stall' (Test-TickGap $now $now.AddSeconds(62) 0 (62*$sec)) $true
+    Assert-Equal 'awake: long own work' (Test-TickGap $now $now.AddSeconds(70) (65*$sec) (70*$sec)) $false
+    Assert-Equal 'awake: short sleep' (Test-TickGap $now $now.AddSeconds(8) 0 (2*$sec)) $true
+    Assert-Equal 'awake: clock moved forward' (Test-TickGap $now $now.AddMinutes(10) 0 $sec) $true
+    Assert-Equal 'awake: clock moved back' (Test-TickGap $now $now.AddSeconds(-5) 0 $sec) $true
+    # Задержка не старит проверки, но запас ограничен минутой между настоящими ответами
+    $lagRun=@{LastTick=$now;PulseAt=$now.AddSeconds(-1);LeakAt=$now.AddSeconds(-5);CountryOkAt=$now.AddSeconds(-20);CountrySince=[datetime]::MinValue;Lag=0.0}
+    Assert-Equal 'lag: usual tick shifts nothing' "$(Add-TickLag $lagRun $now.AddSeconds(2))|$(($now-$lagRun.PulseAt).TotalSeconds)" 'True|1'
+    Assert-Equal 'lag: checks keep their age' "$(Add-TickLag $lagRun $now.AddSeconds(21))|$(($now.AddSeconds(21)-$lagRun.PulseAt).TotalSeconds)|$(($now.AddSeconds(21)-$lagRun.CountryOkAt).TotalSeconds)" 'True|2|21'
+    Assert-Equal 'lag: unset time stays unset' ($lagRun.CountrySince -eq [datetime]::MinValue) $true
+    $lagRun.LastTick=$now.AddSeconds(21)
+    $null=Add-TickLag $lagRun $now.AddSeconds(51)
+    $lagRun.LastTick=$now.AddSeconds(51)
+    Assert-Equal 'lag: limit without real answers' (Add-TickLag $lagRun $now.AddSeconds(81)) $false
+    # Профили брандмауэра читаются в фоне
+    & {
+        function Wait-Profiles { if ($p.Apps.Jobs['profiles']) { [void]$p.Apps.Jobs['profiles'].Async.AsyncWaitHandle.WaitOne(10000) } }
+        $p=@{Apps=New-AppState;Policy=@()}
+        $slow={ param($g,$k) Start-Sleep -Milliseconds 700 }
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+        Step-FirewallProfiles $p $now $slow
+        Assert-Equal 'profiles: tick does not wait' "$($watch.ElapsedMilliseconds -lt 600)|$($p.PolicyPending)" 'True|True'
+        Wait-Profiles
+        Step-FirewallProfiles $p $now.AddSeconds(1) $slow
+        Assert-Equal 'profiles: confirmed' "$($p.PolicyPending)|$($p.Policy.Count)|$(($p.NextPolicy-$now).TotalSeconds)" 'False|0|11'
+        # сеть сменилась, пока шел запрос: старый ответ ее не подтверждает
+        $ok={ param($g,$k) }
+        Step-FirewallProfiles $p $now.AddSeconds(11) $ok
+        $p.PolicyPending=$true; $p.PolicySince=$now.AddSeconds(12)
+        Wait-Profiles
+        Step-FirewallProfiles $p $now.AddSeconds(13) $ok
+        Assert-Equal 'profiles: answer for the old network' "$($p.PolicyPending)|$([bool]$p.Apps.Jobs['profiles'])" 'True|True'
+        Wait-Profiles
+        Step-FirewallProfiles $p $now.AddSeconds(14) $ok
+        Assert-Equal 'profiles: answer for the new network' $p.PolicyPending $false
+        # одна неудача терпима, минута без ответа – нет
+        $bad={ param($g,$k) throw 'прервано' }
+        Step-FirewallProfiles $p $now.AddSeconds(24) $bad
+        Wait-Profiles
+        Assert-Equal 'profiles: one failure tolerated' (Test-Throws { Step-FirewallProfiles $p $now.AddSeconds(25) $bad }) $false
+        Assert-Equal 'profiles: retried in a second' ($p.NextPolicy -eq $now.AddSeconds(26)) $true
+        foreach ($i in 26,50,74) { Step-FirewallProfiles $p $now.AddSeconds($i) $bad; Wait-Profiles }
+        Assert-Equal 'profiles: no answer for a minute' (Test-Throws { Step-FirewallProfiles $p $now.AddSeconds(76) $bad }) $true
+        Wait-Profiles
+        $ban={ param($g,$k) 'групповая политика отключает правила Заслона' }
+        Assert-Equal 'profiles: failure stands until an answer' (Test-Throws { Step-FirewallProfiles $p $now.AddSeconds(78) $ban }) $true
+        Wait-Profiles
+        Step-FirewallProfiles $p $now.AddSeconds(79) $ok
+        Assert-Equal 'profiles: answer ends the failure' ($p.Policy -join ',') 'групповая политика отключает правила Заслона'
+        Step-FirewallProfiles $p $now.AddSeconds(89) $ok
+        Wait-Profiles
+        Step-FirewallProfiles $p $now.AddSeconds(90) $ok
+        Assert-Equal 'profiles: ban lifted by a full answer' @($p.Policy | Where-Object { $_ }).Count 0
+        Step-FirewallProfiles $p $now.AddMinutes(30) $ok
+        Assert-Equal 'profiles: asked again after a pause' $p.PolicyPending $true
+        Wait-Profiles
+        $hold=@{Mode='Protect';Tunnel=@('100.97.0.2');LeakFound=@();PolicyPending=$true;LinkVerified=$true}
+        $f=New-Facts; $f.VpnUp=$f.LockOk=$f.Online=$true
+        Assert-Equal 'profiles: programs wait for the answer' (Get-AppHold $hold $f @{} $now) 'Жду проверки брандмауэра Windows'
+    }
     Initialize-AppReader
     Assert-Equal 'clock available' ([Zaslon.AppReader]::AwakeTicks() -gt 0) $true
     Assert-Equal 'hung write' ([Zaslon.AppReader]::RuleWriteTicks(1)) 0

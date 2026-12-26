@@ -306,9 +306,8 @@ namespace ZaslonTest {
 
     # Две ошибки WMI из журнала. Фактические сетевые настройки в тестах недоступны.
     & {
-        $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $Folder 'zaslon.ps1'),[ref]$null,[ref]$null)
-        $fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-FirewallProblem'},$true)
-        . ([scriptblock]::Create($fn.Extent.Text))
+        # Тот же код, что в фоне, но с подмененными командами Windows
+        function Get-FirewallProblem { $run.Policy=@(& $ProfileReader $AppGroup ([bool]$run.Policy.Count) | Sort-Object -Unique); $run.Policy }
         $Mock=$false
         $Config=@{RepairFirewall=$false}
         $run=@{NextPolicy=[datetime]::MinValue;Policy=@()}
@@ -345,7 +344,6 @@ namespace ZaslonTest {
         $fw.LocalPolicyModifyState=1
         $run.NextPolicy=[datetime]::MinValue
         Assert-Equal 'GPO forbids local rules' (Test-Throws { Get-FirewallProblem }) $true
-        Assert-Equal 'no cache extension on error' $run.NextPolicy ([datetime]::MinValue)
         $fw.LocalPolicyModifyState=0
         $fw.Excluded=$true
         Assert-Equal 'excluded interface' (Test-Throws { Get-FirewallProblem }) $true
