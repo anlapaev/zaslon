@@ -99,6 +99,9 @@ $demo = @{
     Modem = $false; Leak = $false; WifiUp = $true; TunnelDead = $false; OtherCountry = 'KZ'
     SplitRoutes = @(); Proxy = ''; AutoProxy = ''; ClaudeRunning = $true; TravelLeak = $false
     Servers = @('203.0.113.7'); Rules = @()
+    Running = @(@{ Name = 'claude'; Window = 'Claude' }, @{ Name = 'chrome'; Window = 'Новая вкладка' })
+    Programs = @("claude`tC:\Demo\claude.exe`tClaude`t1", "ChatGPT`tC:\Demo\ChatGPT.exe`tChatGPT`t1", "chrome`tC:\Demo\chrome.exe`tGoogle Chrome`t1"
+        "Telegram`tC:\Demo\Telegram.exe`tTelegram`t1", "notepad`tC:\Demo\notepad.exe`tNotepad`t1", "Docker Desktop`tC:\Demo\Docker Desktop.exe`tDocker Desktop`t1")
 }
 
 # --- сеть: быстрые проверки через .NET -------------------------------------
@@ -453,6 +456,7 @@ $run = @{
     TickMs = New-Object System.Collections.Generic.List[double]
     Warnings = @(); ProxyOther = @(); ProxyLan = @(); NextProxy = Get-Date; PacUrl = ''; AutoProxyJob = $null; AutoProxies = @(); AutoProxyLan = @(); AutoProxyAt = $null; NextAutoProxy = Get-Date; ClaudeIps = @(); NextClaudeResolve = Get-Date
     CountryOkAt = [datetime]::MinValue; ClaudeClosed = $false; ClaudeAppId = $null; NextClaudeCheck = Get-Date; ClaudeRunning = $true
+    Programs = $null; ProgramsAt = [datetime]::MinValue; RunningApps = @(); RunningAt = [datetime]::MinValue
     InstalledHash = ''; SourceDir = ''; Update = $null; NextUpdateCheck = Get-Date; NextHeartbeat = Get-Date
 }
 $fullEvery = if ($Mock) { 0 } else { 1 }
@@ -1325,7 +1329,9 @@ function Get-CountryName([string]$Code) {
     if ($countryNames.ContainsKey($Code)) { $countryNames[$Code] } else { $Code }
 }
 function Get-AppName([string]$Name) {
-    if ($appNames.ContainsKey($Name)) { $appNames[$Name] } else { $Name }
+    if ($appNames.ContainsKey($Name)) { return $appNames[$Name] }
+    $known = @($run.Programs | Where-Object { $_.Name -eq $Name })[0]
+    if ($known) { $known.Title } else { $Name }
 }
 
 function Format-Ago([datetime]$Time) {
@@ -1827,6 +1833,7 @@ function Show-Dialog([string]$Title, [string]$Text, [object[]]$Buttons, [scriptb
         [void]$ui.OverlayButtons.Children.Add($element)
         if ($button.Primary -and -not $run.DialogPrimary) { $run.DialogPrimary = $element }
     }
+    $run.DialogKind = ''
     $run.DialogOptions = $Options
     $ui.OverlayFilter.Text = ''
     $ui.OverlayFilter.Visibility = Get-Visibility ([bool]$Options)
@@ -1850,6 +1857,15 @@ function Update-DialogOptions {
         return
     }
     foreach ($row in $rows) {
+        if (!$row.Do) {
+            $note = New-Object System.Windows.Controls.TextBlock
+            $note.Text = $row.Text
+            $note.TextWrapping = 'Wrap'
+            $note.Foreground = $window.Resources['Sub']
+            $note.Margin = '4,6'
+            [void]$ui.OverlayList.Children.Add($note)
+            continue
+        }
         $element = New-Object System.Windows.Controls.Button
         $element.Style = $window.FindResource('Btn')
         $element.HorizontalContentAlignment = 'Left'
@@ -1877,6 +1893,7 @@ function Update-DialogOptions {
 function Hide-Dialog {
     $ui.Overlay.Visibility = 'Collapsed'
     $run.DialogOptions = $null
+    $run.DialogKind = ''
 }
 
 # --- действия пользователя ---------------------------------------------------------
@@ -2054,7 +2071,7 @@ function Request-AddCountry {
 
 function Add-CloseApp([string]$Name) {
     $Name = $Name.Trim() -replace '\.exe$', ''
-    if ($Name -notmatch '^[\w.-]+$' -or $Name -match $ProtectedApps) { Show-Note 'Эту программу закрывать нельзя' $Name 'Warning'; return }
+    if ($Name -notmatch $AppNamePattern -or $Name -match $ProtectedApps -or $Name -match $NeverClose) { Show-Note 'Эту программу закрывать нельзя' $Name 'Warning'; return }
     if (@($Config.CloseApps) -contains $Name) { return }
     $Config.CloseApps = @(@($Config.CloseApps) + $Name)
     Save-Config
@@ -2069,23 +2086,77 @@ function Remove-CloseApp([string]$Name) {
     Sync-Settings
 }
 
+# Список установленных программ собирается в фоне и обновляется, когда открывают поиск.
+function Update-Programs([switch]$Force) {
+    if ($Mock) { if (!$run.Programs) { $run.Programs = @(ConvertFrom-ProgramLines $demo.Programs) }; return }
+    $done = Receive-AppBackground $run.Apps 'programs'
+    if ($done) {
+        $run.Programs = @(ConvertFrom-ProgramLines $done.Items)
+        $run.ProgramsAt = Get-Date
+        $known = @{}
+        foreach ($program in $run.Programs) { $known[$program.Name] = $program.Paths }
+        $run.Apps.Known = $known
+        if ($run.DialogKind -eq 'Apps') { Update-DialogOptions }
+        Sync-Settings
+    }
+    elseif (!$run.Apps.Jobs['programs'] -and ($null -eq $run.Programs -or ($Force -and ((Get-Date) - $run.ProgramsAt).TotalMinutes -ge 5))) {
+        $script = [scriptblock]::Create("param(`$AppNamePattern,`$ProtectedApps,`$NeverClose)`nfunction New-ProgramLine {`n${function:New-ProgramLine}`n}`nfunction Get-InstalledPrograms {`n${function:Get-InstalledPrograms}`n}`nGet-InstalledPrograms")
+        Start-AppBackground $run.Apps 'programs' $script @($AppNamePattern, $ProtectedApps, $NeverClose)
+    }
+}
+
+function Get-RunningApps {
+    if ($Mock) { return $demo.Running }
+    if (((Get-Date) - $run.RunningAt).TotalSeconds -lt 3) { return $run.RunningApps }
+    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $run.RunningApps = @(Get-Process | Where-Object { $_.SessionId -eq $session -and $_.ProcessName -match $AppNamePattern -and
+                $_.ProcessName -notmatch $ProtectedApps -and $_.ProcessName -notmatch $NeverClose } |
+            Group-Object ProcessName | ForEach-Object { @{ Name = $_.Name; Window = "$(@($_.Group | ForEach-Object { $_.MainWindowTitle } | Where-Object { $_ })[0])" } })
+    $run.RunningAt = Get-Date
+    $run.RunningApps
+}
+
+# Строки поиска: программы, пометка об уже добавленных и, если ничего не нашлось, ввод имени вручную.
+function Get-AppOptions([string]$Filter) {
+    $Filter = $Filter -replace '\.exe$', ''
+    # Codex запускается из пакета ChatGPT или из терминала, ярлыка у него нет. Основные программы предлагаем всегда.
+    $main = @('claude', 'ChatGPT', 'codex' | Where-Object { $_ -notin $run.Programs.Name } |
+        ForEach-Object { [pscustomobject]@{ Name = $_; Title = $appNames[$_]; Titles = @() } })
+    $found = @(Select-Programs (@($run.Programs) + $main) (Get-RunningApps) $Config.CloseApps $Filter $appNames)
+    $free = @($found | Where-Object { !$_.Taken })
+    foreach ($item in $free | Select-Object -First 30) {
+        $state = if ($item.Open) { 'открыта' } elseif ($item.Name -in $run.Programs.Name) { 'установлена' } else { 'рекомендуем' }
+        @{ Text = $item.Title; Sub = "$state · процесс $($item.Name)"; Do = [scriptblock]::Create("Add-CloseApp '$($item.Name)'") }
+    }
+    if ($free.Count -gt 30) { @{ Text = "Еще $($free.Count - 30). Введите часть названия." } }
+    $taken = @($found | Where-Object { $_.Taken -and $_.Rank -le 2 } | ForEach-Object { $_.Title })
+    if ($Filter -and $taken.Count) { @{ Text = "Уже в списке: $($taken -join ', ')" } }
+    if ($null -eq $run.Programs) { @{ Text = 'Ищу установленные программы…' } }
+    elseif ($Filter -and !@($found | Where-Object { $_.Rank -le 2 }).Count -and $Filter -match $AppNamePattern -and $Filter -notmatch $ProtectedApps -and $Filter -notmatch $NeverClose) {
+        @{ Text = 'Программа не найдена. Попробуйте другое название или выберите файл.' }
+        @{ Text = "Все равно добавить «$Filter»"; Sub = 'сработает, только если процесс в диспетчере задач называется точно так'
+            Do = [scriptblock]::Create("Add-CloseApp '$Filter'") }
+    }
+}
+
+function Add-CloseAppFile {
+    if ($Mock) { Show-Note 'Выбор файла' 'В демо-режиме открыл бы окно выбора файла.'; return }
+    $picker = New-Object Microsoft.Win32.OpenFileDialog
+    $picker.Title = 'Какую программу защищать?'
+    $picker.Filter = 'Программы (*.exe)|*.exe'
+    $picker.InitialDirectory = $env:ProgramFiles
+    if (!$picker.ShowDialog($window)) { return }
+    $name = [IO.Path]::GetFileNameWithoutExtension($picker.FileName)
+    Add-CloseApp $name
+    if (@($Config.CloseApps) -contains $name -and $picker.FileName -match '^[a-z]:\\[^*?%"<>|:]+\.exe$') { $run.Apps.Learned[$picker.FileName] = $true }
+}
+
 function Request-AddApp {
-    Show-Dialog 'Добавить программу' 'Выберите открытую программу или введите ее имя (как в диспетчере задач, без .exe).' @(@{ Text = 'Отмена'; Do = { } }) {
-        param($Filter)
-        $taken = @($Config.CloseApps)
-        $running = @(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.ProcessName -notmatch $ProtectedApps -and $taken -notcontains $_.ProcessName } |
-            Sort-Object ProcessName -Unique)
-        $list = @($running | Where-Object {
-                -not $Filter -or $_.ProcessName -like "*$Filter*" -or $_.MainWindowTitle -like "*$Filter*" -or (Get-AppName $_.ProcessName) -like "*$Filter*"
-            } | ForEach-Object {
-                @{ Text = Get-AppName $_.ProcessName; Sub = "$($_.ProcessName) · $($_.MainWindowTitle)"; Do = [scriptblock]::Create("Add-CloseApp '$($_.ProcessName)'") } })
-        $name = $Filter -replace '\.exe$', ''
-        if ($name -match '^[\w.-]+$' -and $name -notmatch $ProtectedApps -and $taken -notcontains $name -and
-            -not ($running | Where-Object { $_.ProcessName -eq $name })) {
-            $list += @{ Text = "Добавить «$name»"; Sub = 'программа сейчас не открыта'; Do = [scriptblock]::Create("Add-CloseApp '$name'") }
-        }
-        $list
-    } 'Имя программы'
+    Update-Programs -Force
+    Show-Dialog 'Добавить программу' 'Введите часть названия, можно по-русски. Поиск идет по открытым и установленным программам.' @(
+        @{ Text = 'Выбрать файл программы…'; Do = { Add-CloseAppFile } }
+        @{ Text = 'Отмена'; Do = { } }) { param($Filter) Get-AppOptions $Filter } 'Название программы'
+    $run.DialogKind = 'Apps'
 }
 
 function Get-DemoManyRoutes {
@@ -2707,7 +2778,10 @@ function Sync-Settings {
     }
     $ui.AppChips.Children.Clear()
     foreach ($name in @($Config.CloseApps)) {
-        [void]$ui.AppChips.Children.Add((New-Chip (Get-AppName $name) "процесс $name" ([scriptblock]::Create("Remove-CloseApp '$name'")) $true "app:$name"))
+        $lost = $run.Programs -and $name -in $run.Apps.NotInstalled -and $name -notin $run.Programs.Name
+        $text = if ($lost) { "$(Get-AppName $name) · не найдена" } else { Get-AppName $name }
+        $hint = if ($lost) { "Процесса $name нет ни среди открытых, ни среди установленных программ, поэтому защищать нечего. Если имя неверное, уберите его и добавьте программу через поиск." } else { "процесс $name" }
+        [void]$ui.AppChips.Children.Add((New-Chip $text $hint ([scriptblock]::Create("Remove-CloseApp '$name'")) $true "app:$name"))
     }
     if (@($Config.CloseApps).Count -eq 0) {
         $empty = New-Object System.Windows.Controls.TextBlock
@@ -3327,6 +3401,7 @@ function Invoke-Tick {
     if ($now -ge $run.NextHeartbeat) { Write-Heartbeat }
     if ($facts.LockOk -and -not $facts.Paused -and -not $run.LeakJob -and $now -ge $run.LeakDue) { Start-LeakTest }
     Step-LeakTest
+    Update-Programs
     Update-AppProtection
     Update-Tray
     Update-Ui
@@ -3510,7 +3585,14 @@ if ($SelfTest) {
             Do = { Invoke-UiClick $run.ChipButtons['country:AM']; Invoke-UiClick $ui.AddApp; $ui.OverlayFilter.Text = 'notepad' } }
         @{ Expect = 'Protected'; Check = { (@($Config.AllowedCountries) -join ',') -eq 'KZ' -and (Test-Dialog 'Добавить программу') -and (Get-DialogOption '*notepad*') }
             Shot = '08-pick-app'; Do = { Invoke-UiClick (Get-DialogOption '*notepad*') } }
-        @{ Expect = 'Protected'; Check = { @($Config.CloseApps) -contains 'notepad' }; Do = { Invoke-UiClick $ui.AddApp; $ui.OverlayFilter.Text = 'explorer' } }
+        @{ Expect = 'Protected'; Check = { @($Config.CloseApps) -contains 'notepad' }; Do = { Invoke-UiClick $ui.AddApp; $ui.OverlayFilter.Text = 'gpt' } }
+        # часть имени уже добавленной программы не превращается в новую запись «gpt»
+        @{ Expect = 'Protected'; Check = { -not (Get-DialogOption '*') -and "$($ui.OverlayList.Children[0].Text)" -eq 'Уже в списке: ChatGPT' }
+            Shot = '08b-search-taken'; Do = { $ui.OverlayFilter.Text = 'телеграм' } }
+        @{ Expect = 'Protected'; Check = { (Get-DialogOption 'Telegram') -and @($ui.OverlayList.Children).Count -eq 1 }; Do = { $ui.OverlayFilter.Text = 'кодекс' } }
+        @{ Expect = 'Protected'; Check = { "$($ui.OverlayList.Children[0].Text)" -eq 'Уже в списке: Codex' }
+            Do = { $ui.OverlayFilter.Text = 'nosuchapp' } }
+        @{ Expect = 'Protected'; Check = { (Get-DialogOption 'Все равно добавить*nosuchapp*') -and (Test-DialogFits) }; Shot = '08c-search-none'; Do = { $ui.OverlayFilter.Text = 'explorer' } }
         # системные процессы добавить нельзя, иначе пострадает Windows или сам Заслон
         @{ Expect = 'Protected'; Check = { -not (Get-DialogOption '*explorer*') -and -not (Get-DialogOption '*powershell*') }
             Do = { Hide-Dialog; Add-CloseApp 'powershell'; Invoke-UiClick $run.ChipButtons['app:notepad'] } }

@@ -16,6 +16,8 @@ function Get-TravelSpec([string[]]$Addresses, [string]$Tag) {
 }
 
 # Переносим только параметры пользователя. Сетевые адреса и источники обновлений остаются локальными.
+# Имя процесса без .exe. Пробелы бывают («Docker Desktop»), кавычек и знаков подстановки быть не должно.
+$AppNamePattern = '\A[\w-](?:[\w .+&()-]{0,98}[\w+)-])?\z'
 $NeverClose = 'amnezia|openvpn|wireguard|tun2socks|xray'
 $ProtectedApps = '^(explorer|dwm|winlogon|csrss|lsass|services|svchost|smss|wininit|system|registry|idle|powershell|pwsh|conhost|' +
     'sihost|taskhostw|ctfmon|fontdrvhost|searchhost|startmenuexperiencehost|shellexperiencehost|textinputhost|' +
@@ -46,7 +48,7 @@ function Assert-ZaslonProfile($Profile) {
     }
     if ($Profile.CloseApps -isnot [array] -or $Profile.CloseApps.Count -gt 100) { throw 'Укажите не более 100 программ.' }
     foreach ($app in $Profile.CloseApps) {
-        if ($app -isnot [string] -or $app -notmatch '\A[\w-][\w.-]{0,99}\z' -or $app -match '\.exe$' -or
+        if ($app -isnot [string] -or $app -notmatch $AppNamePattern -or $app -match '\.exe$' -or
             $app -match $ProtectedApps -or $app -match $NeverClose) { throw 'Проверьте имена программ. Системные процессы, VPN и пути к файлам запрещены.' }
     }
     foreach ($key in 'AllowedCountries','CloseApps') {

@@ -280,7 +280,7 @@ function Get-InstalledAppTargets([string[]]$Names) {
         }
     }
     foreach ($name in $Names) {
-        if ($name -notmatch '^[\w.-]+$' -or $name -match $ProtectedApps -or $name -match $NeverClose) { continue }
+        if ($name -notmatch '^[\w .+&()-]+$' -or $name -match $ProtectedApps -or $name -match $NeverClose) { continue }
         foreach ($hive in 'HKCU:','HKLM:') {
             $key=Get-Item -LiteralPath "$hive\Software\Microsoft\Windows\CurrentVersion\App Paths\$name.exe" -ErrorAction SilentlyContinue
             if ($key) {
@@ -293,6 +293,119 @@ function Get-InstalledAppTargets([string[]]$Names) {
         $file="$HOME\.local\bin\$name.exe"
         if ([IO.File]::Exists($file)) { $file }
     }
+}
+
+# --- поиск программ для списка ------------------------------------------------------
+# Строка «процесс, файл, название, 1 – обычный ярлык». Пусто, если добавлять такую программу нельзя.
+function New-ProgramLine([string]$Title,[string]$Target,[string]$Arguments) {
+    $path=$Target.Trim().Trim('"') -replace '/','\'
+    # Discord, Slack и подобные запускаются через Update.exe, а сама программа лежит рядом в app-<версия>.
+    if ($path -match '\\Update\.exe$' -and $Arguments -match '--processStart[= ]+"?([^"]+?\.exe)') {
+        $file=$Matches[1]
+        $folder=Get-ChildItem -LiteralPath (Split-Path $path) -Directory -Filter 'app-*' -ErrorAction SilentlyContinue |
+            Where-Object { [IO.File]::Exists("$($_.FullName)\$file") } | Sort-Object LastWriteTime | Select-Object -Last 1
+        if (!$folder) { return }
+        $path="$($folder.FullName)\$file"
+        $Arguments=''
+    }
+    if ($path -notmatch '^[a-z]:\\[^*?%"<>|:]+\.exe$' -or $path -like "$env:SystemRoot\*") { return }
+    $name=[IO.Path]::GetFileNameWithoutExtension($path)
+    if ($name -notmatch $AppNamePattern -or $name -match $ProtectedApps -or $name -match $NeverClose) { return }
+    if ("$name $Title" -match 'uninst|\bunins\d*\b|деинстал|удалить|удаление') { return }
+    "$name`t$path`t$($Title -replace '\s+',' ')`t$([int]!$Arguments)"
+}
+
+# Установленные программы: ярлыки меню «Пуск» и рабочего стола, приложения из пакетов Windows.
+# Занимает 2–3 с, поэтому вызывается только в фоне.
+function Get-InstalledPrograms {
+    $shell=New-Object -ComObject WScript.Shell
+    foreach ($folder in "$env:ProgramData\Microsoft\Windows\Start Menu\Programs","$env:APPDATA\Microsoft\Windows\Start Menu\Programs",
+        [Environment]::GetFolderPath('Desktop'),[Environment]::GetFolderPath('CommonDesktopDirectory')) {
+        if (!$folder) { continue }
+        foreach ($file in Get-ChildItem -LiteralPath $folder -Filter '*.lnk' -Recurse -File -ErrorAction SilentlyContinue) {
+            try { $link=$shell.CreateShortcut($file.FullName); New-ProgramLine $file.BaseName $link.TargetPath $link.Arguments } catch { }
+        }
+    }
+    $folders=@{}
+    foreach ($key in Get-ChildItem 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages' -ErrorAction SilentlyContinue) {
+        $parts=$key.PSChildName -split '_'
+        $path=[string]$key.GetValue('PackageRootFolder')
+        if ($parts.Count -ge 5 -and $path -and [IO.File]::Exists("$path\AppxManifest.xml")) { $folders["$($parts[0])_$($parts[-1])"]=$path }
+    }
+    foreach ($app in Get-StartApps -ErrorAction SilentlyContinue) {
+        $family,$id=$app.AppID -split '!',2
+        if (!$id -or !$folders[$family]) { continue }
+        try {
+            $manifest=New-Object Xml.XmlDocument
+            $manifest.Load("$($folders[$family])\AppxManifest.xml")
+            foreach ($node in $manifest.SelectNodes('//*[local-name()="Application"]')) {
+                if ($node.GetAttribute('Id') -eq $id -and $node.GetAttribute('Executable')) {
+                    New-ProgramLine $app.Name "$($folders[$family])\$($node.GetAttribute('Executable'))" ''
+                }
+            }
+        } catch { }
+    }
+}
+
+# Одна запись на процесс: у Chrome бывает десяток ярлыков, а закрывается он целиком.
+function ConvertFrom-ProgramLines([string[]]$Lines) {
+    $all=[ordered]@{}
+    foreach ($line in $Lines) {
+        $name,$path,$title,$plain=$line -split "`t"
+        if (!$plain) { continue }
+        if (!$all.Contains($name)) { $all[$name]=[pscustomobject]@{ Name=$name; Title=''; Plain=$false; Titles=@(); Paths=@() } }
+        $item=$all[$name]
+        # Название берем с обычного ярлыка, а не с ярлыка сайта или профиля; из равных – короткое.
+        $isPlain=$plain -eq '1'
+        if (!$item.Title -or ($isPlain -and !$item.Plain) -or ($isPlain -eq $item.Plain -and $title.Length -lt $item.Title.Length)) {
+            $item.Title=$title; $item.Plain=$isPlain
+        }
+        if ($title -notin $item.Titles) { $item.Titles+=$title }
+        if ($path -notin $item.Paths) { $item.Paths+=$path }
+    }
+    @($all.Values)
+}
+
+function ConvertTo-SearchText([string]$Text) { $Text.ToLowerInvariant().Replace([string][char]0x451,[string][char]0x435) -replace '[^\p{L}\p{Nd}]','' }
+
+# Русские названия, которые набирают чаще всего.
+$AppAliases = @{ claude='клод клауд'; chatgpt='чатгпт чат гпт'; codex='кодекс'; chrome='хром гугл'; msedge='эдж'; firefox='файрфокс фаерфокс'
+    telegram='телеграм телеграмм'; discord='дискорд'; cursor='курсор'; opera='опера'; code='vscode вскод'; notepad='блокнот'; steam='стим'; zoom='зум' }
+
+# Installed – из ConvertFrom-ProgramLines, Running – @{ Name; Window }. Сначала точное совпадение, потом начало слова,
+# потом середина; при равенстве – открытые. Без запроса – программы с окном и все установленные.
+function Select-Programs([object[]]$Installed,[object[]]$Running,[string[]]$Taken,[string]$Filter,[hashtable]$Names=@{}) {
+    $items=[ordered]@{}
+    foreach ($p in $Installed) { if ($p) { $items[$p.Name]=@{ Name=$p.Name; Title=$p.Title; Texts=@($p.Titles); Open=$false; Window='' } } }
+    foreach ($p in $Running) {
+        if (!$p) { continue }
+        if (!$items.Contains($p.Name)) {
+            if (!$Filter -and !$p.Window) { continue }
+            $items[$p.Name]=@{ Name=$p.Name; Title=$p.Name; Texts=@(); Open=$true; Window='' }
+        }
+        $items[$p.Name].Open=$true
+        if ($p.Window) { $items[$p.Name].Window=$p.Window }
+    }
+    $query=ConvertTo-SearchText $Filter
+    if ($Filter -and !$query) { return }
+    $found=foreach ($item in $items.Values) {
+        $title=if ($Names[$item.Name]) { $Names[$item.Name] } else { $item.Title }
+        $rank=3
+        if ($query) {
+            $rank=9
+            foreach ($text in @($item.Name,$title)+$item.Texts+@("$($AppAliases[$item.Name])" -split ' ')) {
+                $key=ConvertTo-SearchText $text
+                if (!$key) { continue }
+                $value=if ($key -eq $query) { 0 } elseif ($key.StartsWith($query,[StringComparison]::Ordinal)) { 1 } elseif ($key.Contains($query)) { 2 } else { 9 }
+                if ($value -lt $rank) { $rank=$value }
+            }
+            # Название окна – последняя надежда: во вкладке браузера может быть любое слово.
+            if ($rank -eq 9 -and $item.Window -and (ConvertTo-SearchText $item.Window).Contains($query)) { $rank=4 }
+            if ($rank -eq 9) { continue }
+        }
+        [pscustomobject]@{ Name=$item.Name; Title=$title; Open=$item.Open; Window=$item.Window; Taken=$item.Name -in $Taken; Rank=$rank }
+    }
+    $found | Sort-Object Rank,@{ Expression={ !$_.Open } },Title
 }
 
 # Сначала проверяем новую пару запретов и только после этого снимаем прежнюю.
@@ -414,7 +527,7 @@ function Sync-AppRules([string[]]$Targets,[string]$Sources,$Fw,[object[]]$Existi
 }
 
 function New-AppState {
-    @{ Targets=@(); Learned=@{}; Names=''; CheckAt=[datetime]::MinValue; ScanAt=[datetime]::MinValue; RuleTicks=0L
+    @{ Targets=@(); Learned=@{}; Known=@{}; Names=''; CheckAt=[datetime]::MinValue; ScanAt=[datetime]::MinValue; RuleTicks=0L
        Async=$false; Jobs=@{}; Verified=$false; Pending=0; CheckEvery=20; Runtime=$null; PolicyStale=$false; PolicyNames=@(); PolicyReader=$AppPolicyReader; ScanKey=''
        Count=0; Children=0; Shared=0; Missing=@(); NotInstalled=@(); Alerts=@(); Bypassed=@(); Hold='Проверяю программы'; Error=''; Sources='' }
 }
@@ -446,6 +559,8 @@ function Update-AppTargets($State,[string[]]$Names,[object[]]$Processes,[datetim
     }
     $targets=@{}
     foreach ($id in $State.Installed) { $targets[$id]=$true }
+    # Файл, найденный по ярлыку, получает запрет до первого запуска программы.
+    foreach ($name in $Names) { foreach ($file in $State.Known[$name]) { if ($file) { $targets[$file]=$true } } }
     foreach ($p in $Processes) {
         if (!$p.Child -and $p.Path -and $p.Name -notmatch $ProtectedApps -and $p.Name -notmatch $NeverClose) {
             $State.Learned[$p.Path]=$true

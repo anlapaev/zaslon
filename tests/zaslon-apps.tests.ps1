@@ -111,6 +111,51 @@
             $env:ProgramFiles=$programFiles
         }
     }
+    # Поиск программ для списка
+    & {
+        $dir=Join-Path ([IO.Path]::GetTempPath()) "zaslon-search-$([guid]::NewGuid().ToString('N'))"
+        try {
+            foreach ($file in 'app-1.0\Discord.exe','app-2.0\Discord.exe') {
+                $null=[IO.Directory]::CreateDirectory((Split-Path "$dir\$file"))
+                [IO.File]::WriteAllText("$dir\$file",'')
+            }
+            (Get-Item "$dir\app-1.0").LastWriteTime=(Get-Date).AddDays(-1)
+            Assert-Equal 'shortcut: plain' (New-ProgramLine 'Google Chrome' 'C:\Apps\chrome.exe' '') "chrome`tC:\Apps\chrome.exe`tGoogle Chrome`t1"
+            Assert-Equal 'shortcut: site shortcut is not plain' (New-ProgramLine 'Почта' 'C:\Apps\chrome.exe' '--app-id=1') "chrome`tC:\Apps\chrome.exe`tПочта`t0"
+            Assert-Equal 'shortcut: name with spaces' ((New-ProgramLine 'Docker' 'C:\Apps\Docker Desktop.exe' '') -split "`t")[0] 'Docker Desktop'
+            Assert-Equal 'shortcut: package path slashes' ((New-ProgramLine 'ChatGPT' 'C:\Apps\app/ChatGPT.exe' '') -split "`t")[1] 'C:\Apps\app\ChatGPT.exe'
+            Assert-Equal 'shortcut: Update.exe leads to the newest program' (New-ProgramLine 'Discord' "$dir\Update.exe" '--processStart Discord.exe') "Discord`t$dir\app-2.0\Discord.exe`tDiscord`t1"
+            Assert-Equal 'shortcut: Update.exe without program' (New-ProgramLine 'X' "$dir\Update.exe" '--processStart Nope.exe') $null
+        }
+        finally { if ([IO.Directory]::Exists($dir)) { [IO.Directory]::Delete($dir,$true) } }
+        foreach ($bad in @('Сайт','https://example.com'),@('Папка','C:\Apps'),@('Удалить X','C:\Apps\x.exe'),@('X','C:\Apps\unins000.exe'),
+            @('Uninstall X','C:\Apps\x.exe'),@('Проводник','C:\Apps\explorer.exe'),@('VPN','C:\Apps\AmneziaVPN.exe'),
+            @('Реестр',"$env:SystemRoot\regedit.exe"),@('Кавычка',"C:\Apps\it's.exe"),@('Пусто','')) {
+            Assert-Equal "shortcut: skip $($bad[0])" (New-ProgramLine $bad[0] $bad[1] '') $null
+        }
+        $programs=@(ConvertFrom-ProgramLines @("chrome`tC:\A\chrome.exe`tПочта`t0","chrome`tC:\A\chrome.exe`tGoogle Chrome`t1","Chrome`tD:\B\chrome.exe`tChrome (профиль)`t0",
+            "ChatGPT`tC:\A\ChatGPT.exe`tChatGPT`t1","Telegram`tD:\T\Telegram.exe`tTelegram`t1","Ableton Live 12`tC:\A\Ableton Live 12.exe`tAbleton Live 12 Suite`t1",'broken'))
+        Assert-Equal 'programs: one per process' (($programs | ForEach-Object Name) -join ',') 'chrome,ChatGPT,Telegram,Ableton Live 12'
+        Assert-Equal 'programs: main title and every path' "$($programs[0].Title)|$($programs[0].Paths.Count)" 'Google Chrome|2'
+        $running=@(@{Name='chrome';Window='ChatGPT - Google Chrome'},@{Name='helper';Window=''},@{Name='Portable';Window='Мой проект'})
+        function Find-TestApp($Filter,$Taken=@()) { (Select-Programs $programs $running $Taken $Filter | ForEach-Object Name) -join ',' }
+        Assert-Equal 'search: part of a name' (Find-TestApp 'gpt') 'ChatGPT,chrome'
+        Assert-Equal 'search: spaces, case and Cyrillic' "$(Find-TestApp 'chat GPT')|$(Find-TestApp 'чат гпт')|$(Find-TestApp 'телеграм')|$(Find-TestApp 'хром')" 'ChatGPT,chrome|ChatGPT|Telegram|chrome'
+        Assert-Equal 'search: shortcut title of the same program' (Find-TestApp 'почта') 'chrome'
+        Assert-Equal 'search: several words' (Find-TestApp 'live 12') 'Ableton Live 12'
+        Assert-Equal 'search: hidden process found only by request' "$(Find-TestApp 'help')|$((Find-TestApp '') -match 'helper')" 'helper|False'
+        Assert-Equal 'search: open first without a request' ((Find-TestApp '') -split ',')[0..1] @('chrome','Portable')
+        Assert-Equal 'search: window title' (Find-TestApp 'проект') 'Portable'
+        Assert-Equal 'search: wildcards are plain text' "$(Find-TestApp '[')$(Find-TestApp '*')$(Find-TestApp 'нет такой')" ''
+        Assert-Equal 'search: already added is marked' (@(Select-Programs $programs $running @('chatgpt') 'gpt')[0].Taken) $true
+        foreach ($name in 'Docker Desktop','Notepad++','ChatGPT','1C') { Assert-Equal "name $name allowed" ($name -match $AppNamePattern) $true }
+        foreach ($name in '',' x','x ',"it's",'a*b','a[b]','a"b','a`b','a$b','a\b',"a`nb",'a;b') { Assert-Equal "name rejected $name" ($name -match $AppNamePattern) $false }
+        $s=New-AppState
+        $s.Known=@{ Telegram=@('D:\T\Telegram.exe'); Other=@('D:\T\Other.exe') }
+        function Get-InstalledAppTargets {}
+        Update-AppTargets $s @('telegram','GPT') @() $now
+        Assert-Equal 'rule before the first launch' "$($s.Targets -join ',')|$($s.NotInstalled -join ',')" 'D:\T\Telegram.exe|GPT'
+    }
     function Get-InstalledAppTargets { 'C:\Apps\Demo.exe';'C:\Apps\Helper.exe' }
     $s=New-AppState
     $children=@(@{Name='Demo';Path=$id},@{Child=$true;Path='C:\Apps\Helper.exe'},@{Child=$true;Path='C:\Windows\pwsh.exe'})
