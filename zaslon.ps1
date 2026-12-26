@@ -27,7 +27,7 @@ param(
     [string]$UpdateSource = ''                 # откуда брать обновления (по умолчанию из source.txt)
 )
 
-$AppVersion = '3.17.12'
+$AppVersion = '3.17.13'
 
 $ErrorActionPreference = 'Stop'
 if ($SelfTest) { $Mock = $true }
@@ -512,14 +512,26 @@ function Get-FirewallProblem {
 
     # Групповая политика может отключить свои правила компьютера или исключить сеть.
     if ((Get-Date) -ge $run.NextPolicy) {
-        $run.NextPolicy = (Get-Date).AddSeconds(10)
         $policy = @()
-        foreach ($fwProfile in Get-NetFirewallProfile -PolicyStore ActiveStore) {
-            if ("$($fwProfile.AllowLocalFirewallRules)" -eq 'False') { $policy += 'групповая политика отключает правила Заслона' }
+        try { $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop) }
+        catch {
+            if (!(Test-PolicyReadFailure $_ 'Get-NetFirewallProfile') -or $run.Policy.Count) {
+                throw 'Windows не подтвердила состояние сетевых профилей.'
+            }
+            try { Assert-LocalPolicy (Get-Fw) $AppGroup }
+            catch { throw 'Не удалось проверить профили брандмауэра. Повторяю проверку.' }
+            $profiles = $null
+        }
+        if ($null -ne $profiles -and ($profiles.Count -ne 3 -or 'Domain' -notin $profiles.Name -or
+            'Private' -notin $profiles.Name -or 'Public' -notin $profiles.Name)) { throw 'Windows вернула не все сетевые профили.' }
+        foreach ($fwProfile in $profiles) {
+            if ("$($fwProfile.Enabled)" -ne 'True') { $policy += 'брандмауэр Windows выключен' }
+            if ("$($fwProfile.AllowLocalFirewallRules)" -ne 'True') { $policy += 'групповая политика отключает правила Заслона' }
             $excluded = @($fwProfile.DisabledInterfaceAliases | Where-Object { $_ -and "$_" -ne 'NotConfigured' })
             if ($excluded.Count -gt 0) { $policy += "брандмауэр не действует на: $($excluded -join ', ')" }
         }
         $run.Policy = @($policy | Sort-Object -Unique)
+        $run.NextPolicy = (Get-Date).AddSeconds(10)
     }
     $problems + $run.Policy
 }

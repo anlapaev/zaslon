@@ -540,11 +540,88 @@ function Receive-AppBackground($State,[string]$Key) {
     $result
 }
 
-$AppPolicyReader={
-    param($Group)
-    @(Get-NetFirewallRule -PolicyStore ActiveStore -Group $Group -ErrorAction Stop |
-        Where-Object { $_.Enabled -eq 'True' -and $_.Action -eq 'Block' -and $_.PrimaryStatus -eq 'OK' } | ForEach-Object { $_.DisplayName })
+# Только ошибки доставки запроса WMI. Отрицательный ответ ActiveStore остается окончательным.
+function Test-PolicyReadFailure($Record,[string]$Command) {
+    $Record.FullyQualifiedErrorId -in "MI RESULT 1,$Command","HRESULT 0x80041001,$Command","HRESULT 0x80041032,$Command"
 }
+
+function Assert-LocalPolicy($Fw,[string]$Group) {
+    $ErrorActionPreference='Stop'
+    if (!$Fw.CurrentProfileTypes -or "$($Fw.LocalPolicyModifyState)" -ne '0') { throw 'Windows не подтвердила действие локальных правил.' }
+    foreach ($profile in 1,2,4) {
+        if (!$Fw.FirewallEnabled($profile) -or $Fw.ExcludedInterfaces($profile) -or
+            ($Group -and !$Fw.IsRuleGroupEnabled($profile,$Group))) { throw 'Не подтверждена защита всех сетевых профилей.' }
+    }
+}
+
+function Read-FirewallMonitor {
+    $info=[Diagnostics.ProcessStartInfo]::new("$env:windir\System32\netsh.exe",'advfirewall monitor show firewall rule name=all verbose')
+    $info.UseShellExecute=$false
+    $info.CreateNoWindow=$true
+    $info.RedirectStandardOutput=$true
+    $reader=[Diagnostics.Process]::Start($info)
+    try {
+        $output=$reader.StandardOutput.ReadToEndAsync()
+        if (!$reader.WaitForExit(2500) -or $reader.ExitCode -ne 0 -or !$output.Wait(250)) { throw 'Нет ответа брандмауэра.' }
+        $output.GetAwaiter().GetResult()
+    } finally {
+        try { if (!$reader.HasExited) { $reader.Kill() } } finally { $reader.Dispose() }
+    }
+}
+
+function Get-MonitoredAppRules($Fw,[string]$Group) {
+    $ErrorActionPreference='Stop'
+    Assert-LocalPolicy $Fw $Group
+    $text=Read-FirewallMonitor
+    if (!$text -or $text.TrimEnd() -notmatch '(?m)^Ok\.$') { throw 'Неполный ответ брандмауэра.' }
+    $local=@{}
+    foreach ($r in $Fw.Rules) {
+        if ($r.Grouping -ne $Group) { continue }
+        if ($local.ContainsKey($r.Name) -or !$r.Enabled -or $r.Action -ne 0 -or $r.Direction -notin 1,2) {
+            throw 'Неоднозначное или отключенное правило.'
+        }
+        $local[$r.Name]=if ($r.Direction -eq 1) { 'In' } else { 'Out' }
+    }
+    # Каждое имя и направление должны совпасть с локальным правилом, которое сверяет Sync-AppRules.
+    $active=@{}
+    foreach ($block in ($text -split '(?m)^Rule Name:[ \t]*')) {
+        $lines=$block -split '\r?\n'
+        $name=$lines[0].Trim()
+        if (!$local.ContainsKey($name)) { continue }
+        $fields=@{}
+        foreach ($line in $lines) {
+            if ($line -notmatch '^([^:]+):[ \t]*(.*?)\s*$') { continue }
+            if ($fields.ContainsKey($Matches[1])) { throw 'Неоднозначные параметры правила.' }
+            $fields[$Matches[1]]=$Matches[2]
+        }
+        if ($active[$name] -or $fields.Grouping -ne $Group -or $fields.Enabled -ne 'Yes' -or
+            $fields.Action -ne 'Block' -or $fields.Direction -ne $local[$name] -or
+            $fields.Profiles -ne 'Domain,Private,Public' -or $fields['Rule source'] -ne 'Local Setting' -or
+            $fields.RemoteIP -ne 'Any' -or $fields.Protocol -ne 'Any' -or $fields.InterfaceTypes -ne 'Any') {
+            throw 'Параметры действующего запрета не совпали.'
+        }
+        $active[$name]=$true
+    }
+    if (!$active.Count) { throw 'Нет подтвержденных правил.' }
+    $active.Keys
+}
+
+function Read-AppPolicy([string]$Group) {
+    try { $rules=@(Get-NetFirewallRule -PolicyStore ActiveStore -Group $Group -ErrorAction Stop) }
+    catch {
+        if (!(Test-PolicyReadFailure $_ 'Get-NetFirewallRule')) { throw }
+        return Get-MonitoredAppRules (New-Object -ComObject HNetCfg.FwPolicy2) $Group
+    }
+    foreach ($rule in $rules) {
+        if ($rule.Enabled -eq 'True' -and $rule.Action -eq 'Block' -and $rule.PrimaryStatus -eq 'OK') { $rule.DisplayName }
+    }
+}
+
+# В фоновом потоке нет функций основного окна.
+$policyFunctions=foreach ($fn in 'Test-PolicyReadFailure','Assert-LocalPolicy','Read-FirewallMonitor','Get-MonitoredAppRules','Read-AppPolicy') {
+    "function $fn { $((Get-Item Function:\$fn).Definition) }"
+}
+$AppPolicyReader=[scriptblock]::Create('param($Group)' + [Environment]::NewLine + ($policyFunctions -join [Environment]::NewLine) + [Environment]::NewLine + 'Read-AppPolicy $Group')
 
 # Записывает правила. В программе работает в отдельном потоке: одна запись занимает 20–35 мс, и сотня записей
 # в потоке окна останавливала проверки VPN. Cancel.Stop прерывает работу между записями.
@@ -614,7 +691,7 @@ function Sync-AppRules([string[]]$Targets,[string]$Sources,$Fw,[object[]]$Existi
         $done=Receive-AppBackground $State 'policy'
         if ($done) {
             $State.Confirmed=@{}
-            if ($done.Error) { $State.Verified=$false; throw "Не удалось прочитать действующую политику Windows: $($done.Error)" }
+            if ($done.Error) { $State.Verified=$false; throw 'Windows не подтвердила действующие запреты для программ. Повторяю проверку.' }
             foreach ($name in $done.Items) { $State.Confirmed[$name]=$true }
             foreach ($name in $State.PolicyNames) {
                 if ($keep[$name] -and !$State.Confirmed[$name]) { $State.Confirmed=@{}; $State.Verified=$false; throw 'Правило программ отсутствует в действующей политике Windows.' }

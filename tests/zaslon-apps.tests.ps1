@@ -304,6 +304,74 @@ namespace ZaslonTest {
     Sync-AppRules @() '*' $firewall @($store.Data.Values) $state
     Assert-Equal 'empty list' $store.Data.Count 0
 
+    # Две ошибки WMI из журнала. Фактические сетевые настройки в тестах недоступны.
+    & {
+        $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $Folder 'zaslon.ps1'),[ref]$null,[ref]$null)
+        $fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-FirewallProblem'},$true)
+        . ([scriptblock]::Create($fn.Extent.Text))
+        $Mock=$false
+        $Config=@{RepairFirewall=$false}
+        $run=@{NextPolicy=[datetime]::MinValue;Policy=@()}
+        $rule=@{Name='Zaslon Apps 123';Grouping=$AppGroup;Enabled=$true;Action=0;Direction=2}
+        $fw=[pscustomobject]@{CurrentProfileTypes=6;LocalPolicyModifyState=0;Rules=@($rule);Excluded=$false;On=$true;GroupOn=$true}
+        $fw|Add-Member ScriptMethod FirewallEnabled { param($p) $this.On }
+        $fw|Add-Member ScriptMethod IsRuleGroupEnabled { param($p,$group) $this.GroupOn }
+        $fw|Add-Member ScriptMethod ExcludedInterfaces { param($p) if ($this.Excluded -and $p -eq 4) { 'Wi-Fi' } }
+        function Get-Fw { $fw }
+        function New-Object { param($ComObject) if ($ComObject -ne 'HNetCfg.FwPolicy2') { throw 'unexpected COM' }; $fw }
+        $report=@('Rule Name: Zaslon Apps 123','Enabled: Yes','Direction: Out','Profiles: Domain,Private,Public',
+            'Grouping: Zaslon Apps','RemoteIP: Any','Protocol: Any','InterfaceTypes: Any','Rule source: Local Setting','Action: Block','','Ok.') -join [char]10
+        $sample=$report
+        function Read-FirewallMonitor { $sample }
+        function Get-NetFirewallRule {
+            if ($primaryError) { throw [Management.Automation.ErrorRecord]::new([Exception]::new('WMI'),$primaryError,'NotSpecified',$null) }
+            $primary
+        }
+        function Get-NetFirewallProfile {
+            if ($profileError) { throw [Management.Automation.ErrorRecord]::new([Exception]::new('WMI'),$profileError,'NotSpecified',$null) }
+            $profiles
+        }
+        $primaryError='MI RESULT 1,Get-NetFirewallRule'
+        $profileError='HRESULT 0x80041032,Get-NetFirewallProfile'
+        Assert-Equal 'WMI failure: monitor proves rule' (Read-AppPolicy $AppGroup) $rule.Name
+        Assert-Equal 'WMI cancelled: COM profiles verified' @(Get-FirewallProblem).Count 0
+        foreach ($change in @(@('Yes','No'),@('Block','Allow'),@('Out','In'),@('Public',''),@('Ok.',''),@('Local Setting','Other'),@('Protocol: Any','Protocol: TCP'))) {
+            $sample=$report.Replace($change[0],$change[1])
+            Assert-Equal "reject corrupt monitor $($change[0])" (Test-Throws { Read-AppPolicy $AppGroup }) $true
+        }
+        $sample=$report+[char]10+$report
+        Assert-Equal 'reject duplicate rule' (Test-Throws { Read-AppPolicy $AppGroup }) $true
+        $sample=$report
+        $fw.LocalPolicyModifyState=1
+        $run.NextPolicy=[datetime]::MinValue
+        Assert-Equal 'GPO forbids local rules' (Test-Throws { Get-FirewallProblem }) $true
+        Assert-Equal 'no cache extension on error' $run.NextPolicy ([datetime]::MinValue)
+        $fw.LocalPolicyModifyState=0
+        $fw.Excluded=$true
+        Assert-Equal 'excluded interface' (Test-Throws { Get-FirewallProblem }) $true
+        $fw.Excluded=$false
+        $fw.GroupOn=$false
+        Assert-Equal 'group disabled' (Test-Throws { Read-AppPolicy $AppGroup }) $true
+        $fw.GroupOn=$true
+        $primaryError='AccessDenied,Get-NetFirewallRule'
+        Assert-Equal 'no reserve on access denial' (Test-Throws { Read-AppPolicy $AppGroup }) $true
+        $primaryError=''
+        $primary=@()
+        Assert-Equal 'valid empty policy final' @(Read-AppPolicy $AppGroup).Count 0
+        $primary=@{DisplayName=$rule.Name;Enabled='False';PrimaryStatus='OK';Action='Block'}
+        Assert-Equal 'disabled policy final' @(Read-AppPolicy $AppGroup).Count 0
+        $profileError=''
+        $profiles=@(foreach ($name in 'Domain','Private','Public') { @{Name=$name;Enabled='True';AllowLocalFirewallRules='True'} })
+        $profiles[1].AllowLocalFirewallRules='False'
+        Assert-Equal 'explicit profile ban final' @(Get-FirewallProblem).Count 1
+        $run.NextPolicy=[datetime]::MinValue
+        $profileError='HRESULT 0x80041032,Get-NetFirewallProfile'
+        Assert-Equal 'profile failure cannot clear previous ban' (Test-Throws { Get-FirewallProblem }) $true
+        $profileError=''
+        $profiles=$profiles[0..1]
+        Assert-Equal 'partial profile list' (Test-Throws { Get-FirewallProblem }) $true
+    }
+
     # Работа в фоне. Поддельный брандмауэр – на C#: к нему обращаются из разных потоков.
     & {
         Initialize-TestFirewall
@@ -327,6 +395,16 @@ namespace ZaslonTest {
         $fake.Delay=0
         Complete-Background '*'
         Assert-Equal 'background: closed and confirmed' "$(Get-Sources)|$($bg.Verified)|$($bg.Count)" 'все 4|True|4'
+        $bg.CheckAt=[datetime]::MinValue
+        $bg.PolicyReader={throw 'policy fault'}
+        Sync-Background '*'
+        Wait-AppJobs $bg
+        $reason=''
+        try { Sync-Background '*' } catch { $reason=$_.Exception.Message }
+        Assert-Equal 'policy error explained without EndInvoke' $reason 'Windows не подтвердила действующие запреты для программ. Повторяю проверку.'
+        Assert-Equal 'no retained proof or network on read failure' "$($bg.Verified)|$($bg.Confirmed.Count)|$(Get-Sources)" 'False|0|все 4'
+        $bg.PolicyReader=$AppPolicyReader
+        Complete-Background '*'
         $fake.History.Clear()
         Complete-Background $source
         Assert-Equal 'background: opened after confirmation' "$(Get-Sources)|$($fake.History -join '/')" 'вне туннеля 4|add/add/add/add/remove/remove/remove/remove'
