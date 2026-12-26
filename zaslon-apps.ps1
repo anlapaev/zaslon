@@ -183,11 +183,39 @@ namespace Zaslon {
         foreach(var p in result.Values) if(p.Started>0) retained[p.Id]=p.Started;
         return new List<AppProcess>(result.Values).ToArray();
     }
-    public static string[] Audit(AppProcess[] apps,string[] allowed) {
-        var names=new Dictionary<int,string>();
-        foreach(var p in apps) names[p.Id]=p.Name;
+    static IPAddress Address(byte[] data,int pos,bool v6) {
+        var bytes=new byte[v6?16:4];
+        Array.Copy(data,pos,bytes,0,bytes.Length);
+        var ip=new IPAddress(bytes);
+        return ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip;
+    }
+    // Помощники, которые в последний раз ходили на сайты из исключений AmneziaVPN.
+    public static string[] Bypassed=new string[0];
+    // Одна строка таблицы соединений: 0 – все в порядке, 1 – адрес вне VPN, 2 – разрешенное исключение.
+    // Исключение действует только для общих инструментов (python, curl): у выбранных программ и их файлов
+    // запрет полный. Получатель UDP в таблице не указан, поэтому UDP вне туннеля – всегда тревога.
+    public static int Judge(byte[] data,int pos,bool tcp,bool v6,AppProcess owner,string[] allowed,
+        ICollection<string> files,ulong[] starts,ulong[] ends,string[] never) {
+        var ip=Address(data,pos+(tcp&&!v6?4:0),v6);
+        if(IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any)) return 0;
+        if(Array.IndexOf(allowed,ip.ToString())>=0) return 0;
+        if(!tcp || !owner.Child || owner.Path==null || files.Contains(owner.Path) || starts==null || ends==null) return 1;
+        var peer=Address(data,pos+(v6?24:12),v6);
+        var b=peer.GetAddressBytes();
+        if(b.Length!=4 || (never!=null && Array.IndexOf(never,peer.ToString())>=0)) return 1;
+        ulong n=((ulong)b[0]<<24)|((ulong)b[1]<<16)|((ulong)b[2]<<8)|b[3];
+        int i=Array.BinarySearch(starts,n);
+        if(i<0) i=~i-1;
+        return i>=0 && i<ends.Length && n<=ends[i] ? 2 : 1;
+    }
+    public static string[] Audit(AppProcess[] apps,string[] allowed,string[] targets,ulong[] starts,ulong[] ends,string[] never) {
+        var owners=new Dictionary<int,AppProcess>();
+        foreach(var p in apps) owners[p.Id]=p;
+        var files=new HashSet<string>(targets,StringComparer.OrdinalIgnoreCase);
         var found=new HashSet<string>();
-        if(names.Count==0) return new string[0];
+        var sites=new HashSet<string>();
+        Bypassed=new string[0];
+        if(owners.Count==0) return new string[0];
         foreach(bool tcp in new[]{true,false}) foreach(bool v6 in new[]{false,true}) {
             int af=v6?23:2, size=0;
             // MIB_TCP[6]ROW_OWNER_PID и MIB_UDP[6]ROW_OWNER_PID.
@@ -204,18 +232,15 @@ namespace Zaslon {
             if(count<0 || count>(size-4)/width) throw new InvalidOperationException();
             for(int j=0;j<count;j++) {
                 int pos=4+j*width;
-                string name;
-                if(!names.TryGetValue(BitConverter.ToInt32(data,pos+width-4),out name)) continue;
+                AppProcess owner;
+                if(!owners.TryGetValue(BitConverter.ToInt32(data,pos+width-4),out owner)) continue;
                 if(tcp && BitConverter.ToInt32(data,pos+(v6?48:0))!=5) continue;
-                var bytes=new byte[v6?16:4];
-                Array.Copy(data,pos+(tcp&&!v6?4:0),bytes,0,bytes.Length);
-                var ip=new IPAddress(bytes);
-                if(ip.IsIPv4MappedToIPv6) ip=ip.MapToIPv4();
-                if(IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any)) continue;
-                if(Array.IndexOf(allowed,ip.ToString())<0)
-                    found.Add(name+" · "+(tcp?"TCP":"UDP")+" · "+(v6?"IPv6":"IPv4"));
+                int verdict=Judge(data,pos,tcp,v6,owner,allowed,files,starts,ends,never);
+                if(verdict==1) found.Add(owner.Name+" · "+(tcp?"TCP":"UDP")+" · "+(v6?"IPv6":"IPv4"));
+                if(verdict==2) sites.Add(owner.Name);
             }
         }
+        Bypassed=new List<string>(sites).ToArray();
         return new List<string>(found).ToArray();
     }
  }
@@ -391,7 +416,7 @@ function Sync-AppRules([string[]]$Targets,[string]$Sources,$Fw,[object[]]$Existi
 function New-AppState {
     @{ Targets=@(); Learned=@{}; Names=''; CheckAt=[datetime]::MinValue; ScanAt=[datetime]::MinValue; RuleTicks=0L
        Async=$false; Jobs=@{}; Verified=$false; Pending=0; CheckEvery=20; Runtime=$null; PolicyStale=$false; PolicyNames=@(); PolicyReader=$AppPolicyReader; ScanKey=''
-       Count=0; Children=0; Shared=0; Missing=@(); NotInstalled=@(); Alerts=@(); Hold='Проверяю программы'; Error=''; Sources='' }
+       Count=0; Children=0; Shared=0; Missing=@(); NotInstalled=@(); Alerts=@(); Bypassed=@(); Hold='Проверяю программы'; Error=''; Sources='' }
 }
 
 function Update-AppTargets($State,[string[]]$Names,[object[]]$Processes,[datetime]$Now) {
@@ -525,7 +550,12 @@ function Update-AppProtection {
     $names=@($Config.CloseApps)
     $procs=[Zaslon.AppReader]::Processes($names)
     Update-AppTargets $guard $names $procs $now
-    $alerts=@([Zaslon.AppReader]::Audit($procs,$run.Tunnel))
+    # BypassSet заполнен, только если вы разрешили исключения AmneziaVPN. Адреса Claude из него не считаются,
+    # а пока они неизвестны, исключения не действуют.
+    $claudeIps=@($run.ClaudeIps | Where-Object { $_ })
+    $sites=if ($claudeIps.Count) { $run.BypassSet }
+    $alerts=@([Zaslon.AppReader]::Audit($procs,$run.Tunnel,$guard.Targets,$sites.Starts,$sites.Ends,$claudeIps))
+    $guard.Bypassed=@([Zaslon.AppReader]::Bypassed)
     if ($alerts.Count -and !$guard.Alerts.Count) {
         Show-Note 'Обнаружен адрес вне VPN' ($alerts -join ', ') 'Warning'
     }

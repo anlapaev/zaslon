@@ -124,8 +124,41 @@
     $me=[Diagnostics.Process]::GetCurrentProcess()
     $tree=[Zaslon.AppReader]::Processes(@($me.ProcessName))
     Assert-Equal 'read own process' ($tree.Id -contains $PID) $true
-    Assert-Equal 'empty owner table' ([Zaslon.AppReader]::Audit(@(),@()).Length) 0
-    $null=[Zaslon.AppReader]::Audit($tree,@())
+    Assert-Equal 'empty owner table' ([Zaslon.AppReader]::Audit(@(),@(),@(),$null,$null,@()).Length) 0
+    $null=[Zaslon.AppReader]::Audit($tree,@(),@(),$null,$null,@())
+    # Соединения помощников с сайтами из исключений AmneziaVPN. Строки таблиц Windows выдуманы.
+    & {
+        function New-TestRow([string]$Local,[string]$Peer,[switch]$V6,[switch]$Udp) {
+            $from=[ipaddress]::Parse($Local); $to=[ipaddress]::Parse($Peer)
+            if ($V6 -and $from.AddressFamily -eq 'InterNetwork') { $from=$from.MapToIPv6() }
+            if ($V6 -and $to.AddressFamily -eq 'InterNetwork') { $to=$to.MapToIPv6() }
+            $row=New-Object byte[] 60
+            $from.GetAddressBytes().CopyTo($row,$(if ($V6 -or $Udp) { 4 } else { 8 }))
+            if (!$Udp) { $to.GetAddressBytes().CopyTo($row,$(if ($V6) { 28 } else { 16 })) }
+            ,$row
+        }
+        $sites=New-SpanSet @('198.18.5.10','198.18.6.0/24','160.79.104.10')
+        $helper=[Zaslon.AppProcess]@{Name='python';Child=$true;Path='C:\Python\python.exe'}
+        $guarded=[string[]]@('C:\Apps\Helper.exe')
+        function Get-Verdict($Row,$Who=$helper,$Set=$sites,[switch]$V6,[switch]$Udp) {
+            [Zaslon.AppReader]::Judge($Row,4,!$Udp,[bool]$V6,$Who,[string[]]@('100.77.1.255'),$guarded,$Set.Starts,$Set.Ends,[string[]]@('160.79.104.10'))
+        }
+        $lan='192.168.0.50'
+        Assert-Equal 'bypass: through the tunnel' (Get-Verdict (New-TestRow '100.77.1.255' '203.0.113.9')) 0
+        Assert-Equal 'bypass: this computer' (Get-Verdict (New-TestRow '127.0.0.1' '127.0.0.1')) 0
+        Assert-Equal 'bypass: single site' (Get-Verdict (New-TestRow $lan '198.18.5.10')) 2
+        Assert-Equal 'bypass: range edges' "$(Get-Verdict (New-TestRow $lan '198.18.6.0'))$(Get-Verdict (New-TestRow $lan '198.18.6.255'))" '22'
+        Assert-Equal 'bypass: neighbours are leaks' "$(Get-Verdict (New-TestRow $lan '198.18.5.9'))$(Get-Verdict (New-TestRow $lan '198.18.5.11'))$(Get-Verdict (New-TestRow $lan '198.18.5.255'))$(Get-Verdict (New-TestRow $lan '198.18.7.0'))" '1111'
+        Assert-Equal 'bypass: below and above all ranges' "$(Get-Verdict (New-TestRow $lan '1.1.1.1'))$(Get-Verdict (New-TestRow $lan '223.255.255.255'))" '11'
+        Assert-Equal 'bypass: IPv4 inside an IPv6 socket' "$(Get-Verdict (New-TestRow $lan '198.18.5.10' -V6) -V6)$(Get-Verdict (New-TestRow $lan '203.0.113.9' -V6) -V6)" '21'
+        Assert-Equal 'bypass: real IPv6 is a leak' (Get-Verdict (New-TestRow '2001:db8::5' '2001:db8::9' -V6) -V6) 1
+        Assert-Equal 'bypass: UDP is a leak' (Get-Verdict (New-TestRow $lan '198.18.5.10' -Udp) -Udp) 1
+        Assert-Equal 'bypass: Claude address is a leak' (Get-Verdict (New-TestRow $lan '160.79.104.10')) 1
+        Assert-Equal 'bypass: selected app is a leak' (Get-Verdict (New-TestRow $lan '198.18.5.10') ([Zaslon.AppProcess]@{Name='claude';Path='C:\Apps\claude.exe'})) 1
+        Assert-Equal 'bypass: guarded file is a leak' (Get-Verdict (New-TestRow $lan '198.18.5.10') ([Zaslon.AppProcess]@{Name='Helper';Child=$true;Path='C:\Apps\Helper.exe'})) 1
+        Assert-Equal 'bypass: unknown file is a leak' (Get-Verdict (New-TestRow $lan '198.18.5.10') ([Zaslon.AppProcess]@{Name='x';Child=$true})) 1
+        Assert-Equal 'bypass: not allowed by user' "$(Get-Verdict (New-TestRow $lan '198.18.5.10') $helper $null)$(Get-Verdict (New-TestRow $lan '198.18.5.10') $helper (New-SpanSet @()))" '11'
+    }
     # Локальная коллекция повторяет Add/Item/Remove. Системные правила не открываются.
     $store=[pscustomobject]@{Data=@{}; History=@(); Policy=$true}
     $store | Add-Member ScriptMethod Add { param($r) if (!$this.History.Count) { Start-Sleep -Milliseconds 65 };$this.History+='add';$this.Data[$r.Name]=$r }

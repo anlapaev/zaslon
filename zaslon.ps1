@@ -2385,6 +2385,7 @@ function Update-LogPage {
         , @('Строгий режим', $(if ($run.Apps.Error) { $run.Apps.Error } elseif ($run.Apps.Hold) { $run.Apps.Hold } else { "Правил Windows: $($run.Apps.Count)$(if ($run.Apps.Runtime.Count) { " · для среды Codex: $($run.Apps.Runtime.Count)" })" }))
         , @('Дочерние процессы', "Всего $($run.Apps.Children) · только наблюдение $($run.Apps.Shared)")
         , @('Только наблюдение', $(if ($run.Apps.SharedNames) { $run.Apps.SharedNames -join ', ' } else { 'Нет общих процессов' }))
+        , @('Исключения AmneziaVPN', $(if ($run.Apps.Bypassed.Count) { "Без VPN обращались: $($run.Apps.Bypassed -join ', ')" } else { 'Помощники не обращались при опросе' }))
         , @('Сокеты вне VPN', $(if ($run.Apps.Alerts.Count) { $run.Apps.Alerts -join ', ' } else { 'Не обнаружены при опросе' }))
         , @('Запущены без правила', $(if ($run.Apps.Missing) { $run.Apps.Missing -join ', ' } else { 'Нет' }))
         , @('Не установлены', $(if ($run.Apps.NotInstalled) { $run.Apps.NotInstalled -join ', ' } else { 'Все установлены' }))
