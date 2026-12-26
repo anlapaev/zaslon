@@ -111,6 +111,96 @@ namespace Zaslon {
     public long Started;
     public bool Child;
  }
+ public static class UdpDrops {
+    const string Wfp="fwpuclnt.dll";
+    [StructLayout(LayoutKind.Sequential)] struct Subscription { public IntPtr template; public uint flags; public Guid key; }
+    // FWPM_NET_EVENT2, Windows x64. Поля объединений IPv4 занимают по 16 байт.
+    [StructLayout(LayoutKind.Explicit, Size=120)] struct NetEvent {
+        [FieldOffset(0)] public long time;
+        [FieldOffset(8)] public uint flags;
+        [FieldOffset(12)] public int version;
+        [FieldOffset(16)] public byte protocol;
+        [FieldOffset(20)] public uint local;
+        [FieldOffset(36)] public uint remote;
+        [FieldOffset(52)] public ushort port;
+        [FieldOffset(54)] public ushort destination;
+        [FieldOffset(64)] public int size;
+        [FieldOffset(72)] public IntPtr app;
+        [FieldOffset(104)] public int type;
+        [FieldOffset(112)] public IntPtr details;
+    }
+    delegate void Callback(IntPtr context, ref NetEvent e);
+    static readonly Callback handler=OnEvent;
+    static IntPtr engine, subscription;
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32),DllImport(Wfp)]
+    static extern uint FwpmEngineOpen0(IntPtr server,uint auth,IntPtr identity,IntPtr session,out IntPtr engine);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32),DllImport(Wfp)]
+    static extern uint FwpmNetEventSubscribe1(IntPtr engine,ref Subscription options,Callback callback,IntPtr context,out IntPtr handle);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32),DllImport(Wfp)]
+    static extern uint FwpmEngineClose0(IntPtr engine);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32),DllImport(Wfp,CharSet=CharSet.Unicode,ExactSpelling=true)]
+    static extern uint FwpmGetAppIdFromFileName0(string path,out IntPtr blob);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32),DllImport(Wfp)]
+    static extern void FwpmFreeMemory0(ref IntPtr ptr);
+    static string appId;
+    public static uint Start(string path) {
+        if (IntPtr.Size!=8 || engine!=IntPtr.Zero || String.IsNullOrEmpty(path)) return 1;
+        IntPtr blob;
+        uint rc=FwpmGetAppIdFromFileName0(path,out blob);
+        if (rc!=0) return rc;
+        try { appId=Marshal.PtrToStringUni(Marshal.ReadIntPtr(blob,8),Marshal.ReadInt32(blob)/2); }
+        finally { FwpmFreeMemory0(ref blob); }
+        if (String.IsNullOrEmpty(appId)) return 1;
+        rc=FwpmEngineOpen0(IntPtr.Zero,10,IntPtr.Zero,IntPtr.Zero,out engine);
+        if (rc!=0) return rc;
+        Subscription options=new Subscription();
+        rc=FwpmNetEventSubscribe1(engine,ref options,handler,IntPtr.Zero,out subscription);
+        if (rc!=0) Stop();
+        return rc;
+    }
+    public static void Stop() {
+        Reset(false);
+        if (engine!=IntPtr.Zero) FwpmEngineClose0(engine);
+        engine=IntPtr.Zero;
+    }
+    struct Drop { public long time; public uint local,remote; public ushort port; }
+    static readonly List<Drop> drops=new List<Drop>();
+    static volatile bool active;
+    public static void Reset(bool start) {
+        lock (drops) { drops.Clear(); active=start; }
+    }
+    // В callback данные Windows действительны только до возврата. Указатели не сохраняем.
+    static void OnEvent(IntPtr context,ref NetEvent e) {
+        const int ClassifyDrop=3, Outbound=0x3901, ConnectV4=48;
+        const uint Required=0x13f; // версия IP, протокол, оба адреса и порта, приложение
+        if (!active || e.type!=ClassifyDrop || (e.flags & Required)!=Required ||
+            e.version!=0 || e.protocol!=17 || e.destination!=53 || e.port==0 ||
+            e.details==IntPtr.Zero || e.app==IntPtr.Zero || appId==null || e.size!=appId.Length*2) return;
+        try {
+            if (Marshal.ReadInt16(e.details,8)!=ConnectV4 || Marshal.ReadInt32(e.details,24)!=Outbound ||
+                Marshal.ReadInt32(e.details,28)!=0 || Marshal.PtrToStringUni(e.app,e.size/2)!=appId) return;
+            lock (drops) {
+                if (active && drops.Count<128)
+                    drops.Add(new Drop { time=e.time, local=e.local, remote=e.remote, port=e.port });
+            }
+        } catch { } // Неполное событие ничего не подтверждает.
+    }
+    static uint IPv4(string address) {
+        byte[] bytes=IPAddress.Parse(address).GetAddressBytes();
+        if (bytes.Length!=4) throw new FormatException();
+        return (uint)IPAddress.NetworkToHostOrder(BitConverter.ToInt32(bytes,0));
+    }
+    public static bool Seen(string local,int port,string remote,int destination,DateTime sent) {
+        if (!active || destination!=53 || sent.Kind!=DateTimeKind.Utc) return false;
+        uint from=IPv4(local), to=IPv4(remote);
+        long first=sent.ToFileTimeUtc(), last=DateTime.UtcNow.ToFileTimeUtc();
+        lock (drops) {
+            foreach (Drop d in drops)
+                if (d.time>=first && d.time<=last && d.port==port && d.local==from && d.remote==to) return true;
+        }
+        return false;
+    }
+ }
  public static class AppReader {
     // Счетчик останавливается во сне. Долгий вызов или сбой часов не вычитаем из паузы.
     [DllImport("kernel32.dll")]
@@ -780,11 +870,19 @@ function Start-UdpRead($Job) {
 
 # Читаем один снимок для всех проб. Повторяем в пределах прежнего срока, пока есть пробелы.
 function Step-UdpRead($Job,[bool]$CanRetry) {
+    if ($Job.Native) {
+        foreach ($probe in $Job.Probes) {
+            if ($probe.Type -ne 'Udp' -or !$probe.SentUtc -or $probe.DropConfirmed -or $probe.Outcome -ne 'Silent') { continue }
+            try {
+                $probe.DropConfirmed=[Zaslon.UdpDrops]::Seen($probe.Local,$probe.LocalPort,$probe.Remote,$probe.Port,$probe.SentUtc)
+            } catch { } # Останется проверка через netsh.
+        }
+    }
     if ($Job.Reader) {
         try {
             if (!$Job.Reader.HasExited -or !$Job.Output.IsCompleted) { return }
             if ($Job.Reader.ExitCode -eq 0) {
-                $xml=[xml]$Job.Output.GetAwaiter().GetResult()
+                $xml=[xml]$Job.Output.GetAwaiter().GetResult().Trim()
                 foreach ($probe in $Job.Probes) {
                     if (Test-UdpDrop $probe $xml.netEvents.item) { $probe.DropConfirmed=$true }
                 }

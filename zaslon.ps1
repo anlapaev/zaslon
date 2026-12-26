@@ -27,7 +27,7 @@ param(
     [string]$UpdateSource = ''                 # откуда брать обновления (по умолчанию из source.txt)
 )
 
-$AppVersion = '3.17.11'
+$AppVersion = '3.17.12'
 
 $ErrorActionPreference = 'Stop'
 if ($SelfTest) { $Mock = $true }
@@ -891,6 +891,7 @@ function Update-Warnings {
 function Stop-LeakTest {
     $job = $run.LeakJob
     if (-not $job) { return }
+    if ($job.Native) { [Zaslon.UdpDrops]::Reset($false) }
     Stop-UdpRead $job
     foreach ($probe in $job.Probes) { try { if ($probe.Client) { $probe.Client.Dispose() } } catch { } }
     $run.LeakJob = $null
@@ -1032,6 +1033,7 @@ function Start-LeakTest {
         Complete-LeakTest @{ Found = @(if ($demo.Leak) { 'интернет (TCP)' }); Proof = $proof; Denied = 3; Total = 3 }
         return
     }
+    if ($run.UdpEvents) { [Zaslon.UdpDrops]::Reset($true) }
     $probes = @()
     foreach ($nic in Get-PhysicalNic $run.Net) {
         foreach ($ip in $nic.IPv4 | Where-Object { $_ -notlike '169.254.*' }) {
@@ -1053,7 +1055,7 @@ function Start-LeakTest {
         }
         foreach ($ip in $nic.IPv6) { $probes += New-LeakProbe 'Tcp' 'IPv6' $ip '2606:4700:4700::1001' 443 }
     }
-    $run.LeakJob = @{ Started = Get-Date; Probes = $probes }
+    $run.LeakJob = @{ Started = Get-Date; Probes = $probes; Native = $run.UdpEvents }
 }
 
 function Step-LeakTest {
@@ -3331,6 +3333,11 @@ $script:tray.add_MouseClick({
 $script:tray.add_MouseDoubleClick({ param($s, $e) if ($e.Button -eq 'Left') { Invoke-Safe { $flyout.Hide(); Show-Window } } })
 if (!$Mock) {
     Initialize-AppReader
+    try {
+        $code=[Zaslon.UdpDrops]::Start([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName)
+        $run.UdpEvents=($code -eq 0)
+    } catch { $run.UdpEvents=$false }
+    if (!$run.UdpEvents) { Write-ZaslonLog 'Подписка на события UDP недоступна. Проверяю через netsh.' }
     $guard=$run.Apps
     $previous=@(Get-ZaslonFwRule | Where-Object Grouping -eq $AppGroup)
     foreach ($rule in $previous) {
@@ -3880,6 +3887,7 @@ finally {
     $launchGuard.Stop = $true
     Stop-CountryCheck
     Stop-LeakTest
+    if ($run.UdpEvents) { [Zaslon.UdpDrops]::Stop() }
     if ($Mock) { Get-StandIns | Stop-Process -Force -ErrorAction SilentlyContinue }
     $script:tray.Visible = $false
     $script:tray.Dispose()

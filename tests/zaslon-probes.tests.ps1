@@ -115,6 +115,75 @@
         }
         function Start-UdpRead($Job) {}
         $run.LeakJob=@{Started=Get-Date;Probes=$probes}
+        # netsh может разорвать имя поля. Такой XML отбрасываем целиком.
+        $broken="<netEvents>$item$other<serviceS" + [char]10 + 'ids/></netEvents>'
+        Set-Sample $broken
+        Step-LeakTest
+        Assert-Equal 'split XML never proves a block' "$([bool]$lan.DropConfirmed)|$([bool]$wan.DropConfirmed)" 'False|False'
+        # Передаем обработчику синтетическое событие FWPM_NET_EVENT2 без открытия сеанса Windows.
+        if ([IntPtr]::Size -eq 8) {
+            $api=[Zaslon.UdpDrops]
+            $eventType=$api.GetNestedType('NetEvent','NonPublic')
+            $callback=$api.GetMethod('OnEvent',[Reflection.BindingFlags]'NonPublic,Static')
+            $id=$api.GetField('appId','NonPublic,Static')
+            $details=[Runtime.InteropServices.Marshal]::AllocHGlobal(48)
+            $app=[Runtime.InteropServices.Marshal]::StringToHGlobalUni('demo')
+            try {
+                $id.SetValue($null,'demo')
+                [Zaslon.UdpDrops]::Reset($true)
+                [Runtime.InteropServices.Marshal]::WriteInt16($details,8,48)
+                [Runtime.InteropServices.Marshal]::WriteInt32($details,24,0x3901)
+                [Runtime.InteropServices.Marshal]::WriteInt32($details,28,0)
+                $e=[Activator]::CreateInstance($eventType)
+                $e.type=3; $e.flags=0x13f; $e.protocol=17; $e.port=50123; $e.destination=53
+                $e.local=3221225992; $e.remote=3221225985
+                $e.app=$app; $e.details=$details; $e.size=8; $e.time=$stamp.ToFileTimeUtc()
+                function Send-Event { $callback.Invoke($null,@([IntPtr]::Zero,$e)) }
+                function Test-Seen { [Zaslon.UdpDrops]::Seen($lan.Local,$lan.LocalPort,$lan.Remote,$lan.Port,$lan.SentUtc) }
+                foreach ($key in 'type','flags','protocol','port','destination','local','remote','time','size') {
+                    $saved=$e.$key
+                    $e.$key=1
+                    Send-Event
+                    Assert-Equal "native rejects wrong $key" (Test-Seen) $false
+                    $e.$key=$saved
+                }
+                $id.SetValue($null,'peer')
+                Send-Event
+                Assert-Equal 'native rejects wrong app' (Test-Seen) $false
+                $id.SetValue($null,'demo')
+                [Runtime.InteropServices.Marshal]::WriteInt32($details,24,0x3900)
+                Send-Event
+                Assert-Equal 'native rejects incoming' (Test-Seen) $false
+                [Runtime.InteropServices.Marshal]::WriteInt32($details,24,0x3901)
+                Send-Event
+                $run.LeakJob.Native=$true
+                Set-Sample $broken
+                Step-LeakTest
+                Assert-Equal 'direct proof survives broken XML only for matching socket' "$($lan.DropConfirmed)|$([bool]$wan.DropConfirmed)" 'True|False'
+                Set-Sample "<netEvents>$other</netEvents>"
+                Step-LeakTest
+                Assert-Equal 'reserve completes missing proof' $wan.DropConfirmed $true
+                $e.port=50124
+                $e.remote=3405803783
+                Send-Event
+                $lan.DropConfirmed=$wan.DropConfirmed=$false
+                Set-Sample $broken
+                $run.LeakJob.Started=(Get-Date).AddSeconds(-5)
+                Step-LeakTest
+                Assert-Equal 'both direct proofs survive malformed reserve at deadline' $run.LeakProof 'Proven'
+                $lan.Outcome=$wan.Outcome='Silent'
+                Assert-Equal 'native stops at cancellation' (Test-Seen) $false
+                [Zaslon.UdpDrops]::Reset($true)
+                Assert-Equal 'native cleared at cancellation' (Test-Seen) $false
+            } finally {
+                [Zaslon.UdpDrops]::Reset($false)
+                $id.SetValue($null,$null)
+                [Runtime.InteropServices.Marshal]::FreeHGlobal($app)
+                [Runtime.InteropServices.Marshal]::FreeHGlobal($details)
+            }
+            $lan.DropConfirmed=$wan.DropConfirmed=$false
+            $run.LeakJob=@{Started=Get-Date;Probes=$probes}
+        }
         Set-Sample "<netEvents>$item</netEvents>" 1
         Step-LeakTest
         Set-Sample "<netEvents>$item"
