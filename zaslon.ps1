@@ -27,7 +27,7 @@ param(
     [string]$UpdateSource = ''                 # откуда брать обновления (по умолчанию из source.txt)
 )
 
-$AppVersion = '3.17.10'
+$AppVersion = '3.17.11'
 
 $ErrorActionPreference = 'Stop'
 if ($SelfTest) { $Mock = $true }
@@ -891,6 +891,7 @@ function Update-Warnings {
 function Stop-LeakTest {
     $job = $run.LeakJob
     if (-not $job) { return }
+    Stop-UdpRead $job
     foreach ($probe in $job.Probes) { try { if ($probe.Client) { $probe.Client.Dispose() } } catch { } }
     $run.LeakJob = $null
 }
@@ -907,7 +908,12 @@ function New-LeakProbe([string]$Type, [string]$Kind, [string]$Local, [string]$Re
         else {
             $probe.Client = New-Object System.Net.Sockets.UdpClient $localEnd
             $query = New-DnsQuery 'example.com'
-            [void]$probe.Client.Send($query, $query.Length, (New-Object System.Net.IPEndPoint $remoteIp, $Port))
+            $destination = New-Object System.Net.IPEndPoint $remoteIp, $Port
+            $probe.Local = $Local
+            $probe.LocalPort = $probe.Client.Client.LocalEndPoint.Port
+            $sent = [datetime]::UtcNow
+            [void]$probe.Client.Send($query, $query.Length, $destination)
+            $probe.SentUtc = $sent
             $probe.Task = $probe.Client.ReceiveAsync()
         }
     }
@@ -1056,14 +1062,22 @@ function Step-LeakTest {
     $age = ((Get-Date) - $job.Started).TotalSeconds
     $pending = @($job.Probes | Where-Object { $_.Type -eq 'Tcp' -and $_.Task -and -not $_.Task.IsCompleted }).Count
     # События сброса Windows хранит 30 с. По запоздавшей проверке вывод сделать нельзя, начинаем заново.
-    if ($age -gt 25) { Stop-LeakTest; $run.LeakDue = Get-Date; return }
-    if ($age -lt 2.5 -or ($pending -gt 0 -and $age -lt 4)) { return }
+    $answered = $false
     foreach ($probe in $job.Probes) {
         $probe.Outcome = Get-ProbeOutcome $probe
-        if (Test-UdpDrop $probe) { $probe.Outcome='Denied' }
-        try { if ($probe.Client) { $probe.Client.Dispose() } } catch { }
+        if (!$probe.Control -and $probe.Outcome -eq 'Answered') { $answered = $true }
     }
-    $run.LeakJob = $null
+    if (!$answered) {
+        if ($age -gt 25 -or $age -lt 0) { Stop-LeakTest; $run.LeakDue = Get-Date; return }
+        $waiting = $age -lt 2.5 -or ($pending -gt 0 -and $age -lt 4)
+        Step-UdpRead $job $waiting
+        if ($waiting) { return }
+    }
+    foreach ($probe in $job.Probes) {
+        $probe.Outcome = Get-ProbeOutcome $probe
+        if ($probe.DropConfirmed -and $probe.Outcome -eq 'Silent') { $probe.Outcome='Denied' }
+    }
+    Stop-LeakTest
     Complete-LeakTest (Get-LeakVerdict $job.Probes)
 }
 

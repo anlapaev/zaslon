@@ -739,15 +739,65 @@ function Update-AppProtection {
     $guard.Error=''
 }
 
-# Windows может принять UDP-датаграмму в сокет и затем отбросить ее.
-# Учитываем только событие этого процесса, порта и адреса за время проверки.
-function Test-UdpDrop($Probe) {
-    if (!$Probe.Client -or $Probe.Type -ne 'Udp' -or $Probe.Outcome -ne 'Silent') { return $false }
+# Windows может принять UDP-датаграмму и затем отбросить ее. Время в XML дано в миллисекундах.
+function Test-UdpDrop($Probe,$Items) {
+    if ($Probe.Type -ne 'Udp' -or $Probe.Outcome -ne 'Silent' -or !$Probe.SentUtc -or !$Probe.LocalPort) { return $false }
+    $start=$Probe.SentUtc.AddTicks(-($Probe.SentUtc.Ticks % [TimeSpan]::TicksPerMillisecond))
+    foreach ($item in $Items) {
+        $h=$item.header
+        if ($item.type -notin 'FWPM_NET_EVENT_TYPE_PUBLIC_CLASSIFY_DROP','FWPM_NET_EVENT_TYPE_CLASSIFY_DROP' -or
+            $item.classifyDrop.msFwpDirection -ne 'MS_FWP_DIRECTION_OUT' -or !$h.appId.asString -or
+            $h.ipVersion -ne 'FWP_IP_VERSION_V4' -or $h.ipProtocol -ne '17' -or
+            $h.localAddrV4 -ne $Probe.Local -or $h.localPort -ne "$($Probe.LocalPort)" -or
+            $h.remoteAddrV4 -ne $Probe.Remote -or $h.remotePort -ne "$($Probe.Port)") { continue }
+        $at=[datetime]::MinValue
+        if ([datetime]::TryParseExact($h.timeStamp,'yyyy-MM-ddTHH:mm:ss.fffZ',[cultureinfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::AdjustToUniversal,[ref]$at) -and
+            $at -ge $start -and $at -le [datetime]::UtcNow) { return $true }
+    }
+    $false
+}
+
+function Stop-UdpRead($Job) {
+    if (!$Job.Reader) { return }
+    try { if (!$Job.Reader.HasExited) { $Job.Reader.Kill() } } catch {}
+    try { $Job.Reader.Dispose() } catch {}
+    $Job.Reader=$Job.Output=$null
+}
+
+function Start-UdpRead($Job) {
     try {
-        $endpoint=$Probe.Client.Client.LocalEndPoint
-        if (!$endpoint.Port -or !$Probe.Remote -or !$Probe.Port) { return $false }
         $path=[Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
-        $events=(& "$env:windir\System32\netsh.exe" wfp show netevents file=- protocol=17 "appid=$path" "localaddr=$($endpoint.Address)" "localport=$($endpoint.Port)" "remoteaddr=$($Probe.Remote)" "remoteport=$($Probe.Port)" timewindow=30) -join ' '
-        $LASTEXITCODE -eq 0 -and $events -match 'FWPM_NET_EVENT_TYPE_(PUBLIC_)?CLASSIFY_DROP'
-    } catch { $false }
+        $info=[Diagnostics.ProcessStartInfo]::new("$env:windir\System32\netsh.exe",
+            ('wfp show netevents file=- protocol=17 remoteport=53 "appid={0}" timewindow=30' -f $path))
+        $info.UseShellExecute=$false
+        $info.CreateNoWindow=$true
+        $info.RedirectStandardOutput=$true
+        $Job.Reader=[Diagnostics.Process]::Start($info)
+        $Job.Output=$Job.Reader.StandardOutput.ReadToEndAsync()
+    } catch { Stop-UdpRead $Job }
+}
+
+# Читаем один снимок для всех проб. Повторяем в пределах прежнего срока, пока есть пробелы.
+function Step-UdpRead($Job,[bool]$CanRetry) {
+    if ($Job.Reader) {
+        try {
+            if (!$Job.Reader.HasExited -or !$Job.Output.IsCompleted) { return }
+            if ($Job.Reader.ExitCode -eq 0) {
+                $xml=[xml]$Job.Output.GetAwaiter().GetResult()
+                foreach ($probe in $Job.Probes) {
+                    if (Test-UdpDrop $probe $xml.netEvents.item) { $probe.DropConfirmed=$true }
+                }
+            }
+        } catch { } # Без записи Windows запрет не подтвержден.
+        Stop-UdpRead $Job
+    }
+    if ($CanRetry) {
+        foreach ($probe in $Job.Probes) {
+            if ($probe.SentUtc -and !$probe.DropConfirmed -and $probe.Outcome -eq 'Silent') {
+                Start-UdpRead $Job
+                break
+            }
+        }
+    }
 }

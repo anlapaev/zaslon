@@ -88,6 +88,65 @@
     Assert-Equal 'real leak has no second chance' ([bool](Get-AppHold $run $facts $Config (Get-Date))) $true
     $tests[1].Outcome='Denied'
     $run.LeakFound=@()
+    # Каждой пробе нужна своя исходящая блокировка после отправки.
+    & {
+        $stamp=[datetime]::UtcNow.AddSeconds(-1)
+        $time=$stamp.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+        $item="<item><header><timeStamp>$time</timeStamp><ipVersion>FWP_IP_VERSION_V4</ipVersion><ipProtocol>17</ipProtocol><localAddrV4>192.0.2.8</localAddrV4><localPort>50123</localPort><remoteAddrV4>192.0.2.1</remoteAddrV4><remotePort>53</remotePort><appId><asString>app</asString></appId></header><type>FWPM_NET_EVENT_TYPE_PUBLIC_CLASSIFY_DROP</type><classifyDrop><msFwpDirection>MS_FWP_DIRECTION_OUT</msFwpDirection></classifyDrop></item>"
+        $other=$item.Replace('192.0.2.1','203.0.113.7').Replace('50123','50124').Replace('PUBLIC_','')
+        $lan=@{Type='Udp';Kind='router';Lan=$true;Outcome='Silent';Local='192.0.2.8';LocalPort=50123;Remote='192.0.2.1';Port=53;SentUtc=$stamp.AddMilliseconds(-2)}
+        $wan=$lan.Clone()
+        $wan.Kind='internet'; $wan.Lan=$false; $wan.Remote='203.0.113.7'; $wan.LocalPort=50124
+        function Read-Sample($items) { ([xml]"<netEvents>$items</netEvents>").netEvents.item }
+        Assert-Equal 'matching public drop' (Test-UdpDrop $lan (Read-Sample $item)) $true
+        Assert-Equal 'matching private drop' (Test-UdpDrop $wan (Read-Sample $other)) $true
+        foreach($pair in @(@('192.0.2.8','192.0.2.9'),@('192.0.2.1','192.0.2.2'),@('50123','50125'),@('53<','54<'),
+            @('17<','6<'),@('DIRECTION_OUT','DIRECTION_IN'),@('CLASSIFY_DROP','CLASSIFY_ALLOW'),@('VERSION_V4','VERSION_V6'),
+            @('>app<','><'),@($time,'invalid'),@($time,$stamp.AddMinutes(1).ToString('yyyy-MM-ddTHH:mm:ss.fffZ')))){
+            Assert-Equal "reject $($pair[0])" (Test-UdpDrop $lan (Read-Sample $item.Replace($pair[0],$pair[1]))) $false
+        }
+        $late=$lan.Clone(); $late.SentUtc=$stamp.AddMilliseconds(1)
+        Assert-Equal 'same port before send' (Test-UdpDrop $late (Read-Sample $item)) $false
+        Assert-Equal 'cannot join unrelated fields' (Test-UdpDrop $lan (Read-Sample ($item.Replace('50123','50124')+$other.Replace('50124','50123')))) $false
+        $probes=@($lan,$wan,@{Type='Tcp';Kind='TCP';Outcome='Denied'},@{Type='Tcp';Control=$true;Outcome='Answered'})
+        function Set-Sample($xml,$code=0) {
+            $run.LeakJob.Reader=[pscustomobject]@{HasExited=$true;ExitCode=$code}
+            $run.LeakJob.Output=[Threading.Tasks.Task]::FromResult([string]$xml)
+        }
+        function Start-UdpRead($Job) {}
+        $run.LeakJob=@{Started=Get-Date;Probes=$probes}
+        Set-Sample "<netEvents>$item</netEvents>" 1
+        Step-LeakTest
+        Set-Sample "<netEvents>$item"
+        Step-LeakTest
+        Assert-Equal 'failed reads prove nothing' ([bool]$lan.DropConfirmed) $false
+        Set-Sample "<netEvents>$item</netEvents>"
+        Step-LeakTest
+        Assert-Equal 'only router confirmed early' "$($lan.DropConfirmed)|$([bool]$wan.DropConfirmed)" 'True|False'
+        $run.LeakJob.Started=(Get-Date).AddSeconds(-5)
+        Set-Sample "<netEvents>$other</netEvents>"
+        Step-LeakTest
+        Assert-Equal 'two independent snapshots suffice' $run.LeakProof 'Proven'
+        $lan.Outcome='Silent'; $wan.Outcome='Silent'
+        $wan.Task=[Threading.Tasks.Task]::FromResult(1)
+        $run.LeakJob=@{Started=Get-Date;Probes=$probes}
+        Step-LeakTest
+        Assert-Equal 'answer wins now despite saved drops' "$($run.LeakProof)|$([bool]$run.LeakJob)|$([bool](Get-AppHold $run $facts $Config (Get-Date)))" 'Leak|False|True'
+        $lan.Outcome=$wan.Outcome='Silent'
+        $wan.Task=$null; $lan.DropConfirmed=$wan.DropConfirmed=$false
+        $reader=[pscustomobject]@{HasExited=$false;Killed=$false;Disposed=$false}
+        $reader | Add-Member ScriptMethod Kill { $this.Killed=$true }
+        $reader | Add-Member ScriptMethod Dispose { $this.Disposed=$true }
+        $run.LeakJob=@{Started=(Get-Date).AddSeconds(-5);Probes=$probes;Reader=$reader}
+        Step-LeakTest
+        Assert-Equal 'hung reader cannot extend deadline' "$($run.LeakProof)|$([bool]$run.LeakJob)|$($reader.Killed)|$($reader.Disposed)" 'Unknown|False|True|True'
+        Assert-Equal 'no inherited proof in new job' ([bool](Get-AppHold $run $facts $Config (Get-Date))) $true
+        $run.LeakJob=@{Started=Get-Date;Probes=$probes}
+        Set-Sample "<netEvents>$item$other</netEvents>"
+        Stop-LeakTest
+        Assert-Equal 'cancel discards unprocessed snapshot' "$($lan.DropConfirmed)|$($wan.DropConfirmed)|$([bool]$run.LeakJob)" 'False|False|False'
+    }
+    $run.LeakFound=@()
     # Опоздавшая проверка не дает вывода
     $run.LeakProof='Proven'
     $run.LeakJob=@{Started=(Get-Date).AddSeconds(-26);Probes=@(@{Type='Udp';Kind='UDP';Outcome='Silent'})}
