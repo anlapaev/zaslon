@@ -1,8 +1,8 @@
 {
-    "version":  "3.17.4",
-    "ref":  "v3.17.4",
+    "version":  "3.17.5",
+    "ref":  "v3.17.5",
     "files":  {
-                  "CHANGELOG.md":  "dd6ab916f11b524ed53f28d3d9f1be65b5f3e8b8552ab02c3098504510132f2c",
+                  "CHANGELOG.md":  "4bdadb186e2cbf3f28a767805b6d49d806f77185396d458b399bd4456a166d61",
                   "config.json":  "53effeedf0aaca1d5a5150559e17523a7ffa4ae3d85fc67d53e9751ad7d34741",
                   "install.cmd":  "2b774d3ca5ca30e2222a565c03a2b9fbeb9a1735faf49357ed224b264e9a05aa",
                   "install.ps1":  "10f4e40e3982210fb792cf483a0deb670767f52387c48211b67c3dacd2cb7d08",
@@ -10,8 +10,8 @@
                   "release-key.xml":  "e103feab9701bb19390d04a3102d880299691b8460109692fa39120373f1ced2",
                   "uninstall.cmd":  "f3523d59115bb1b281439243372ae906b506a18b731e09d654c98d298cac8d83",
                   "update.ps1":  "d12382e58e18f473ae60b650f823c31b8934cf56f8700c93b636fffbc346a5bf",
-                  "zaslon.ps1":  "7912fef64fdab650157575b22e8f3f04f1de3911335d59ddcc058d92620cd4e1",
-                  "zaslon-apps.ps1":  "3c136f16fe09bdf8ffdc550b668a793c96f35f20215f6f5cd1224ca264fdf406",
+                  "zaslon.ps1":  "8a68e7c6f219e4620a9fb1f67158a085efe068291817c6f2322717a40af2d967",
+                  "zaslon-apps.ps1":  "d4f3d682e186be02cfb25db07bde5be161f9d1dd71dc91ba5c86ceaf12ba71a9",
                   "zaslon-core.ps1":  "f6eba423105f48cd972af9937d2a44bc0bb4fdaab097779546fd8d4c8b2bba3c",
                   "zaslon-dns.ps1":  "f3b43a3c8723cee2b3e9e0a2ae53722b708f7097bb4d807fa659043c964adafe",
                   "zaslon-flyout.xaml":  "7f36b17fb28cf88051552f26c0b3db8194bb2d569412a638cc550fd93fa770b5",

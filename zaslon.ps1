@@ -27,7 +27,7 @@ param(
     [string]$UpdateSource = ''                 # откуда брать обновления (по умолчанию из source.txt)
 )
 
-$AppVersion = '3.17.4'
+$AppVersion = '3.17.5'
 
 $ErrorActionPreference = 'Stop'
 if ($SelfTest) { $Mock = $true }
