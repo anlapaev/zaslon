@@ -2457,6 +2457,7 @@ function Update-LogPage {
         , @('Дочерние процессы', "Всего $($run.Apps.Children) · только наблюдение $($run.Apps.Shared)")
         , @('Только наблюдение', $(if ($run.Apps.SharedNames) { $run.Apps.SharedNames -join ', ' } else { 'Нет общих процессов' }))
         , @('Исключения AmneziaVPN', $(if ($run.Apps.Bypassed.Count) { "Без VPN обращались: $($run.Apps.Bypassed -join ', ')" } else { 'Помощники не обращались при опросе' }))
+        , @('UDP вне туннеля', $(if ($run.Apps.Watched.Count) { "Под запретом правил: $($run.Apps.Watched -join ', ')" } else { 'Не обнаружен при опросе' }))
         , @('Сокеты вне VPN', $(if ($run.Apps.Alerts.Count) { $run.Apps.Alerts -join ', ' } else { 'Не обнаружены при опросе' }))
         , @('Запущены без правила', $(if ($run.Apps.Missing) { $run.Apps.Missing -join ', ' } else { 'Нет' }))
         , @('Не установлены', $(if ($run.Apps.NotInstalled) { $run.Apps.NotInstalled -join ', ' } else { 'Все установлены' }))

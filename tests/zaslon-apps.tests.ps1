@@ -197,7 +197,25 @@
         Assert-Equal 'bypass: below and above all ranges' "$(Get-Verdict (New-TestRow $lan '1.1.1.1'))$(Get-Verdict (New-TestRow $lan '223.255.255.255'))" '11'
         Assert-Equal 'bypass: IPv4 inside an IPv6 socket' "$(Get-Verdict (New-TestRow $lan '198.18.5.10' -V6) -V6)$(Get-Verdict (New-TestRow $lan '203.0.113.9' -V6) -V6)" '21'
         Assert-Equal 'bypass: real IPv6 is a leak' (Get-Verdict (New-TestRow '2001:db8::5' '2001:db8::9' -V6) -V6) 1
-        Assert-Equal 'bypass: UDP is a leak' (Get-Verdict (New-TestRow $lan '198.18.5.10' -Udp) -Udp) 1
+        $udp=New-TestRow $lan '0.0.0.0' -Udp
+        Assert-Equal 'udp: helper is only watched' (Get-Verdict $udp -Udp) 3
+        Assert-Equal 'udp: helper with unknown file is only watched' (Get-Verdict $udp ([Zaslon.AppProcess]@{Name='x';Child=$true}) -Udp) 3
+        Assert-Equal 'udp: guarded program is only watched' (Get-Verdict $udp ([Zaslon.AppProcess]@{Name='Helper';Path='C:\Apps\Helper.exe'}) -Udp) 3
+        Assert-Equal 'udp: program without its own rule is an alarm' "$(Get-Verdict $udp ([Zaslon.AppProcess]@{Name='claude';Path='C:\Other\claude.exe'}) -Udp)$(Get-Verdict $udp ([Zaslon.AppProcess]@{Name='claude'}) -Udp)" '11'
+        Assert-Equal 'udp: tunnel and this computer' "$(Get-Verdict (New-TestRow '100.77.1.255' '0.0.0.0' -Udp) -Udp)$(Get-Verdict (New-TestRow '127.0.0.1' '0.0.0.0' -Udp) -Udp)$(Get-Verdict (New-TestRow '0.0.0.0' '0.0.0.0' -Udp) -Udp)" '000'
+        # настоящая таблица Windows. Только адрес туннеля: сокет на адресе Wi-Fi заметил бы установленный Заслон
+        $own=@([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.Name -eq 'AmneziaVPN' -and $_.OperationalStatus -eq 'Up' } |
+            ForEach-Object { $_.GetIPProperties().UnicastAddresses } | ForEach-Object Address |
+            Where-Object { $_.AddressFamily -eq 'InterNetwork' -and ![ipaddress]::IsLoopback($_) })[0]
+        if ($own) {
+            $socket=New-Object Net.Sockets.UdpClient (New-Object Net.IPEndPoint $own,0)
+            try {
+                $self=[Zaslon.AppProcess]@{Id=$PID;Name='tool';Child=$true;Path='C:\Tools\tool.exe'}
+                Assert-Equal 'udp: real socket raises no alarm' "$([Zaslon.AppReader]::Audit(@($self),@(),@(),$null,$null,@()).Length)|$([Zaslon.AppReader]::Watched -join ',')" '0|tool · IPv4'
+                $self.Child=$false
+                Assert-Equal 'udp: real socket without a rule' ([Zaslon.AppReader]::Audit(@($self),@(),@(),$null,$null,@()) -join ',') 'tool · UDP · IPv4'
+            } finally { $socket.Close() }
+        }
         Assert-Equal 'bypass: Claude address is a leak' (Get-Verdict (New-TestRow $lan '160.79.104.10')) 1
         Assert-Equal 'bypass: selected app is a leak' (Get-Verdict (New-TestRow $lan '198.18.5.10') ([Zaslon.AppProcess]@{Name='claude';Path='C:\Apps\claude.exe'})) 1
         Assert-Equal 'bypass: guarded file is a leak' (Get-Verdict (New-TestRow $lan '198.18.5.10') ([Zaslon.AppProcess]@{Name='Helper';Child=$true;Path='C:\Apps\Helper.exe'})) 1

@@ -191,15 +191,22 @@ namespace Zaslon {
     }
     // Помощники, которые в последний раз ходили на сайты из исключений AmneziaVPN.
     public static string[] Bypassed=new string[0];
-    // Одна строка таблицы соединений: 0 – все в порядке, 1 – адрес вне VPN, 2 – разрешенное исключение.
-    // Исключение действует только для общих инструментов (python, curl): у выбранных программ и их файлов
-    // запрет полный. Получатель UDP в таблице не указан, поэтому UDP вне туннеля – всегда тревога.
+    // Открытые UDP-сокеты вне туннеля: их видно в журнале, но сеть они не закрывают.
+    public static string[] Watched=new string[0];
+    // Одна строка таблицы соединений: 0 – все в порядке, 1 – адрес вне VPN, 2 – разрешенное исключение,
+    // 3 – только наблюдение. Исключение действует только для общих инструментов (python, curl):
+    // у выбранных программ и их файлов запрет полный.
+    // Соединение TCP установлено, только если пакеты прошли. UDP-сокет существует и тогда, когда брандмауэр
+    // отбросил все пакеты, поэтому сам по себе утечку не доказывает. Его держат правила: файлам программ
+    // закрыто все вне туннеля, помощникам – все, кроме домашней сети, сервера VPN и разрешенных исключений.
+    // Если правила не подтверждены, сеть закрывает Get-AppHold. Тревога – у программы без своего правила.
     public static int Judge(byte[] data,int pos,bool tcp,bool v6,AppProcess owner,string[] allowed,
         ICollection<string> files,ulong[] starts,ulong[] ends,string[] never) {
         var ip=Address(data,pos+(tcp&&!v6?4:0),v6);
         if(IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any)) return 0;
         if(Array.IndexOf(allowed,ip.ToString())>=0) return 0;
-        if(!tcp || !owner.Child || owner.Path==null || files.Contains(owner.Path) || starts==null || ends==null) return 1;
+        if(!tcp) return owner.Child || (owner.Path!=null && files.Contains(owner.Path)) ? 3 : 1;
+        if(!owner.Child || owner.Path==null || files.Contains(owner.Path) || starts==null || ends==null) return 1;
         var peer=Address(data,pos+(v6?24:12),v6);
         var b=peer.GetAddressBytes();
         if(b.Length!=4 || (never!=null && Array.IndexOf(never,peer.ToString())>=0)) return 1;
@@ -214,7 +221,8 @@ namespace Zaslon {
         var files=new HashSet<string>(targets,StringComparer.OrdinalIgnoreCase);
         var found=new HashSet<string>();
         var sites=new HashSet<string>();
-        Bypassed=new string[0];
+        var watched=new HashSet<string>();
+        Bypassed=new string[0]; Watched=new string[0];
         if(owners.Count==0) return new string[0];
         foreach(bool tcp in new[]{true,false}) foreach(bool v6 in new[]{false,true}) {
             int af=v6?23:2, size=0;
@@ -238,9 +246,11 @@ namespace Zaslon {
                 int verdict=Judge(data,pos,tcp,v6,owner,allowed,files,starts,ends,never);
                 if(verdict==1) found.Add(owner.Name+" · "+(tcp?"TCP":"UDP")+" · "+(v6?"IPv6":"IPv4"));
                 if(verdict==2) sites.Add(owner.Name);
+                if(verdict==3) watched.Add(owner.Name+" · "+(v6?"IPv6":"IPv4"));
             }
         }
         Bypassed=new List<string>(sites).ToArray();
+        Watched=new List<string>(watched).ToArray();
         return new List<string>(found).ToArray();
     }
  }
@@ -529,7 +539,7 @@ function Sync-AppRules([string[]]$Targets,[string]$Sources,$Fw,[object[]]$Existi
 function New-AppState {
     @{ Targets=@(); Learned=@{}; Known=@{}; Names=''; CheckAt=[datetime]::MinValue; ScanAt=[datetime]::MinValue; RuleTicks=0L
        Async=$false; Jobs=@{}; Verified=$false; Pending=0; CheckEvery=20; Runtime=$null; PolicyStale=$false; PolicyNames=@(); PolicyReader=$AppPolicyReader; ScanKey=''
-       Count=0; Children=0; Shared=0; Missing=@(); NotInstalled=@(); Alerts=@(); Bypassed=@(); Hold='Проверяю программы'; Error=''; Sources='' }
+       Count=0; Children=0; Shared=0; Missing=@(); NotInstalled=@(); Alerts=@(); Bypassed=@(); Watched=@(); Hold='Проверяю программы'; Error=''; Sources='' }
 }
 
 function Update-AppTargets($State,[string[]]$Names,[object[]]$Processes,[datetime]$Now) {
@@ -671,6 +681,7 @@ function Update-AppProtection {
     $sites=if ($claudeIps.Count) { $run.BypassSet }
     $alerts=@([Zaslon.AppReader]::Audit($procs,$run.Tunnel,$guard.Targets,$sites.Starts,$sites.Ends,$claudeIps))
     $guard.Bypassed=@([Zaslon.AppReader]::Bypassed)
+    $guard.Watched=@([Zaslon.AppReader]::Watched)
     if ($alerts.Count -and !$guard.Alerts.Count) {
         Show-Note 'Обнаружен адрес вне VPN' ($alerts -join ', ') 'Warning'
     }
