@@ -425,13 +425,21 @@ function Start-AppBackground($State,[string]$Key,[scriptblock]$Script,[object[]]
     if ($State.Jobs[$Key]) { return }
     $shell=[powershell]::Create().AddScript($Script)
     foreach ($argument in $Arguments) { [void]$shell.AddArgument($argument) }
-    $State.Jobs[$Key]=@{ Shell=$shell; Async=$shell.BeginInvoke() }
+    $State.Jobs[$Key]=@{ Shell=$shell; Async=$shell.BeginInvoke(); Started=Get-Date }
 }
 
 # Готовый результат фонового вызова или $null, если он еще идет (или не запускался).
 function Receive-AppBackground($State,[string]$Key) {
     $job=$State.Jobs[$Key]
-    if (!$job -or !$job.Async.IsCompleted) { return $null }
+    if (!$job) { return $null }
+    if (!$job.Async.IsCompleted) {
+        if (((Get-Date)-$job.Started).TotalSeconds -lt 60) { return $null }
+        # Вызов Windows завис. Ждать его дальше нельзя: пока он числится за программой, новый запрет не начнется.
+        if ($Key -eq 'write' -and $State.Cancel) { $State.Cancel.Stop=$true }
+        [void]$job.Shell.BeginStop($null,$null)
+        $State.Jobs.Remove($Key)
+        return @{ Items=@(); Error='Windows не ответила за минуту' }
+    }
     $State.Jobs.Remove($Key)
     $result=@{ Items=@(); Error='' }
     try {

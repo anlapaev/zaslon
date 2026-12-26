@@ -377,6 +377,21 @@ namespace ZaslonTest {
         $fake.DisableFirst()
         Complete-Background $other
         Assert-Equal 'background: disabled rule replaced' "$($fake.Count)|$(@($fake.All() | Where-Object { !$_.Enabled }).Count)" '4|0'
+        # Запись зависла посреди закрытия сети: Заслон сообщает о сбое и начинает новую
+        $fake.Delay=1500
+        Sync-Background '*'
+        $hung=$bg.Jobs['write']
+        Sync-Background '*'
+        Assert-Equal 'background: slow write is awaited' ([object]::ReferenceEquals($bg.Jobs['write'],$hung)) $true
+        $hung.Started=(Get-Date).AddSeconds(-61)
+        $cancel=$bg.Cancel
+        Assert-Equal 'background: hung write reported' (Test-Throws { Sync-Background '*' }) $true
+        Assert-Equal 'background: hung write abandoned' "$($cancel.Stop)|$([bool]$bg.Jobs['write'])" 'True|False'
+        $fake.Delay=0
+        Complete-Background '*'
+        Assert-Equal 'background: closed after a hang' (@($fake.All() | Where-Object LocalAddresses -eq '*' | Group-Object { "$($_.Direction)|$($_.ApplicationName)$($_.LocalAppPackageId)" }).Count) 4
+        [void]$hung.Async.AsyncWaitHandle.WaitOne(5000)
+        Complete-Background '*'
         $pair=@()
         Complete-Background '*'
         Assert-Equal 'background: empty list' $fake.Count 0
