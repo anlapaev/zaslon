@@ -23,12 +23,17 @@
     }
     Assert-Equal 'no tunnel' (Get-BlockedSources @()) '*'
     Assert-Equal 'dual stack' (Get-BlockedSources $run.Tunnel) '0.0.0.0-100.77.1.254,100.77.2.0-255.255.255.255,::-fd12::ff,fd12::101-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'
-    Assert-Equal 'IPv4 only' (Get-BlockedSources @('10.0.1.0')) '0.0.0.0-10.0.0.255,10.0.1.1-255.255.255.255,::/1,8000::/1'
-    Assert-Equal 'IPv6 only' (Get-BlockedSources @('2001:db8::ffff')) '0.0.0.0/1,128.0.0.0/1,::-2001:db8::fffe,2001:db8::1:0-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'
+    Assert-Equal 'IPv4 only' (Get-BlockedSources @('10.0.1.0')) '0.0.0.0-10.0.0.255,10.0.1.1-255.255.255.255,::-7fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff,8000::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'
+    Assert-Equal 'IPv6 only' (Get-BlockedSources @('2001:db8::ffff')) '0.0.0.0-127.255.255.255,128.0.0.0-255.255.255.255,::-2001:db8::fffe,2001:db8::1:0-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'
     foreach ($ip in '0.0.0.0','::','::1','127.0.0.1','ff02::2','fe80::1','bad') {
         Assert-Equal "invalid $ip" (Test-Throws { Get-BlockedSources @($ip) }) $true
     }
     $id='C:\Apps\Demo.exe'
+    foreach ($tunnel in @{Name='IPv4';Ip=@('10.0.1.0')},@{Name='IPv6';Ip=@('2001:db8::ffff')},@{Name='IPv4+IPv6';Ip=$run.Tunnel}) {
+        $wantedSources=Get-BlockedSources $tunnel.Ip
+        $sample=New-AppRule $id $wantedSources 2
+        Assert-Equal "stable check for $($tunnel.Name) tunnel" (@(1..6 | Where-Object { Test-AppRule $sample $id 2 $wantedSources }).Count) 6
+    }
     $source=Get-BlockedSources $run.Tunnel
     $rule=New-AppRule $id $source 2
     Assert-Equal 'outbound all protocols' (Test-AppRule $rule $id 2 $source) $true
@@ -192,6 +197,64 @@
     Wait-AppJob $bg 'policy'
     Sync-Background $source
     Assert-Equal 'background: old removed after confirmation' $store.Data.Count 4
+    # Среда Codex: сотни файлов. Смена состояния не должна переписывать их правила и останавливать такт.
+    & {
+        $store.Data.Clear()
+        [AppDomain]::CurrentDomain.SetData('zaslon-test-rules',$store.Data)
+        $AppPolicyReader={ param($g) @([AppDomain]::CurrentDomain.GetData('zaslon-test-rules').Clone().Keys) }
+        function Get-ZaslonFwRule { @($store.Data.Values) }
+        function Get-Fw { $firewall }
+        $codex='C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1-1-0_26.1.1.0_x64__aaa'
+        $big=New-AppState
+        $big.Async=$true
+        $big.Targets=@('C:\Program Files\WindowsApps\OpenAI.Codex_1.0.0.0_x64__bbb\app\Codex.exe')+@(1..20 | ForEach-Object { "$codex\tool$_.exe" })
+        function Get-RuntimeRule { @($store.Data.Values | Where-Object ApplicationName -like "$codex*") }
+        function Step-Barrier($s,$filter) {
+            $store.History=@()
+            Set-AppBarrier $s $filter
+            foreach ($job in $s.Jobs['policy'],$s.Runtime.Jobs['policy']) { if ($job) { [void]$job.Async.AsyncWaitHandle.WaitOne(10000) } }
+            $store.History.Count
+        }
+        # Повторяет такты, пока есть работа; возвращает наибольшее число записей за такт.
+        function Complete-Barrier($s,$filter) {
+            $most=0
+            foreach ($i in 1..60) {
+                $most=[math]::Max($most,(Step-Barrier $s $filter))
+                if (!$store.History.Count -and !$s.Runtime.Pending -and !$s.Runtime.Jobs['policy']) { break }
+            }
+            $most
+        }
+        $first=Step-Barrier $big '*'
+        Assert-Equal 'runtime: main app first, runtime in portions' "$first|$((Get-RuntimeRule).Count)" '10|8'
+        $most=Complete-Barrier $big '*'
+        Assert-Equal 'runtime: portion limit kept, all files covered' "$($most -le 8)|$((Get-RuntimeRule).Count)" 'True|40'
+        $most=Complete-Barrier $big $source
+        Assert-Equal 'runtime: tunnel address applied in portions' "$($most -le 12)|$(@(Get-RuntimeRule | Where-Object LocalAddresses -eq $source).Count)|$($store.Data.Count)" 'True|40|42'
+        $names=(Get-RuntimeRule | ForEach-Object Name | Sort-Object) -join ','
+        foreach ($filter in '*',$source,'*') { $null=Complete-Barrier $big $filter }
+        Assert-Equal 'runtime: hold and release leave runtime rules alone' ((Get-RuntimeRule | ForEach-Object Name | Sort-Object) -join ',') $names
+        Assert-Equal 'runtime: hold still closes the main app' (@($store.Data.Values | Where-Object { $_.ApplicationName -like '*Codex.exe' -and $_.LocalAddresses -eq '*' }).Count) 2
+        $again=New-AppState
+        $again.Async=$true
+        $again.Targets=$big.Targets
+        $null=Complete-Barrier $again '*'
+        Assert-Equal 'runtime: restart keeps confirmed rules' ((Get-RuntimeRule | ForEach-Object Name | Sort-Object) -join ',') $names
+        $store.Data.Remove((Get-RuntimeRule)[0].Name)
+        $null=Complete-Barrier $again '*'
+        Assert-Equal 'runtime: removed rule restored at once' (Get-RuntimeRule).Count 40
+        $other=Get-BlockedSources @('100.77.9.9')
+        $covered=$true
+        foreach ($i in 1..60) {
+            $null=Step-Barrier $again $other
+            if (@(Get-RuntimeRule | Group-Object { "$($_.Direction)|$($_.ApplicationName)" }).Count -ne 40) { $covered=$false }
+            if (!$store.History.Count -and !$again.Runtime.Pending -and !$again.Runtime.Jobs['policy']) { break }
+        }
+        Assert-Equal 'runtime: new tunnel address never leaves a file uncovered' "$covered|$(@(Get-RuntimeRule | Where-Object LocalAddresses -eq $other).Count)|$((Get-RuntimeRule).Count)" 'True|40|40'
+        $again.Targets=@()
+        $most=Complete-Barrier $again $other
+        Assert-Equal 'runtime: empty list clears rules in portions' "$($most -le 10)|$($store.Data.Count)" 'True|0'
+        [AppDomain]::CurrentDomain.SetData('zaslon-test-rules',$null)
+    }
     $scan=New-AppState
     $scan.Async=$true
     $ProtectedApps='^(explorer)$'; $NeverClose='amnezia'

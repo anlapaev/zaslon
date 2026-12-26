@@ -1,5 +1,7 @@
 ﻿# Строгий режим. Эти запреты не зависят от списка исключений AmneziaVPN.
 $AppGroup = 'Zaslon Apps'
+# Файлы среды выполнения Codex: их сотни, и правила для них меняются отдельно и порциями.
+$RuntimeFiles = '\\WindowsApps\\OpenAI\.Codex[^_\\]'
 function Get-BlockedSources([string[]]$Tunnel) {
     if (!$Tunnel.Count) { return '*' }
     $parts = foreach ($length in 4,16) {
@@ -9,7 +11,10 @@ function Get-BlockedSources([string[]]$Tunnel) {
         $ip = $Tunnel | ForEach-Object { [ipaddress]::Parse($_) } |
             Where-Object { $_.GetAddressBytes().Length -eq $length } | Select-Object -First 1
         if (!$ip) {
-            if ($length -eq 4) { '0.0.0.0/1'; '128.0.0.0/1' } else { '::/1'; '8000::/1' }
+            # Не «::/1,8000::/1»: Windows при каждом чтении меняет такие подсети местами, а маску IPv4
+            # переписывает. Сверка не сходилась, и правила пересоздавались без конца.
+            if ($length -eq 4) { '0.0.0.0-127.255.255.255'; '128.0.0.0-255.255.255.255' }
+            else { '::-7fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'; "8000::-$last" }
             continue
         }
         if ([ipaddress]::IsLoopback($ip) -or $ip.IsIPv6LinkLocal -or $ip.IsIPv6Multicast -or
@@ -295,7 +300,7 @@ $AppPolicyReader={
         Where-Object { $_.Enabled -eq 'True' -and $_.Action -eq 'Block' -and $_.PrimaryStatus -eq 'OK' } | ForEach-Object { $_.DisplayName })
 }
 
-function Sync-AppRules([string[]]$Targets,[string]$Sources,$Fw,[object[]]$Existing,$State,[string]$Group=$AppGroup) {
+function Sync-AppRules([string[]]$Targets,[string]$Sources,$Fw,[object[]]$Existing,$State,[string]$Group=$AppGroup,[int]$Limit=0) {
     $wanted=@{}
     foreach ($id in $Targets) {
         foreach ($dir in 2,1) { $wanted["$dir|$id"]=@{ Id=$id; Direction=$dir } }
@@ -312,6 +317,12 @@ function Sync-AppRules([string[]]$Targets,[string]$Sources,$Fw,[object[]]$Existi
             $wanted.Remove($key)
         } else { $remove+=$item.Name }
     }
+    # Одна запись в брандмауэр занимает 20–35 мс. С ограничением за такт делается только часть работы.
+    $State.Pending=0
+    if ($Limit -and $wanted.Count -gt $Limit) {
+        $State.Pending=$wanted.Count-$Limit
+        foreach ($key in @($wanted.Keys | Select-Object -Skip $Limit)) { $wanted.Remove($key) }
+    }
     # Фоновая сверка: итог прошлой проверки действующей политики, если он готов.
     $async=[bool]$State.Async
     if ($async) {
@@ -324,7 +335,7 @@ function Sync-AppRules([string[]]$Targets,[string]$Sources,$Fw,[object[]]$Existi
                 if ($keep[$name] -and !$active[$name]) { $State.Verified=$false; throw 'Правило программ отсутствует в действующей политике Windows.' }
             }
             $State.Verified=!$State.PolicyStale
-            $State.CheckAt=if ($State.PolicyStale) { Get-Date } else { (Get-Date).AddSeconds(20) }
+            $State.CheckAt=if ($State.PolicyStale) { Get-Date } else { (Get-Date).AddSeconds($State.CheckEvery) }
         }
     }
     $work=0L
@@ -358,13 +369,15 @@ function Sync-AppRules([string[]]$Targets,[string]$Sources,$Fw,[object[]]$Existi
         foreach ($name in $keep.Keys) {
             if (!$active[$name]) { throw 'Правило программ отсутствует в действующей политике Windows.' }
         }
-        $State.CheckAt=(Get-Date).AddSeconds(20)
+        $State.CheckAt=(Get-Date).AddSeconds($State.CheckEvery)
     }
+    $left=$Limit
     foreach ($name in $remove) {
         if ($keep[$name]) { throw 'Повторяется имя правила программ.' }
         # Старые правила снимаются, только когда Windows подтвердила новые: до этого действуют
         # и те и другие, а запрет сильнее разрешения – программы без сети, но не без защиты.
-        if ($async -and $keep.Count -and !$State.Verified) { continue }
+        if ($async -and $keep.Count -and !$State.Verified) { $State.Pending++; continue }
+        if ($Limit -and ($State.Pending -or $left-- -le 0)) { $State.Pending++; continue }
         $started=[Zaslon.AppReader]::AwakeTicks()
         $Fw.Rules.Remove($name)
         $work+=[Zaslon.AppReader]::RuleWriteTicks($started)
@@ -377,7 +390,7 @@ function Sync-AppRules([string[]]$Targets,[string]$Sources,$Fw,[object[]]$Existi
 
 function New-AppState {
     @{ Targets=@(); Learned=@{}; Names=''; CheckAt=[datetime]::MinValue; ScanAt=[datetime]::MinValue; RuleTicks=0L
-       Async=$false; Jobs=@{}; Verified=$false; PolicyStale=$false; PolicyNames=@(); PolicyReader=$AppPolicyReader; ScanKey=''
+       Async=$false; Jobs=@{}; Verified=$false; Pending=0; CheckEvery=20; Runtime=$null; PolicyStale=$false; PolicyNames=@(); PolicyReader=$AppPolicyReader; ScanKey=''
        Count=0; Children=0; Shared=0; Missing=@(); NotInstalled=@(); Alerts=@(); Hold='Проверяю программы'; Error=''; Sources='' }
 }
 
@@ -435,9 +448,35 @@ function Update-AppTargets($State,[string[]]$Names,[object[]]$Processes,[datetim
 }
 
 function Set-AppBarrier($State,[string]$Sources) {
-    $existing=@(Get-ZaslonFwRule | Where-Object Grouping -eq $AppGroup)
-    Sync-AppRules $State.Targets $Sources (Get-Fw) $existing $State
-    if ($State.Changed -or $existing.Count -ne $State.Count) { $script:fwSnap=$null }
+    $main=@(); $runtime=@()
+    foreach ($rule in Get-ZaslonFwRule) {
+        if ($rule.Grouping -ne $AppGroup) { continue }
+        if ($rule.ApplicationName -match $RuntimeFiles) { $runtime+=$rule } else { $main+=$rule }
+    }
+    Sync-AppRules @($State.Targets -notmatch $RuntimeFiles) $Sources (Get-Fw) $main $State
+    if ($State.Changed -or $main.Count -ne $State.Count) { $script:fwSnap=$null }
+    if ($State.Async) { Update-RuntimeRules $State $Sources $runtime }
+}
+
+# Среде выполнения Codex всегда закрыты все адреса, кроме адреса туннеля. При паузе, проверке или
+# обрыве эти правила не переписываются: сотни записей подряд останавливали окно и проверки VPN
+# на 7–13 с, за это время проверки могли устареть, и сеть программ закрылась бы снова.
+function Update-RuntimeRules($State,[string]$Sources,[object[]]$Existing) {
+    if (!$State.Runtime) { $State.Runtime=New-AppState; $State.Runtime.CheckEvery=300; $State.Runtime.NextAt=[datetime]::MinValue }
+    $rt=$State.Runtime
+    $rt.Async=$true
+    $targets=@($State.Targets -match $RuntimeFiles)
+    $key="$($targets.Count)|$($Existing.Count)"
+    # Адрес туннеля берем, только когда связь через VPN подтверждена. До этого верим прежним правилам.
+    if ($Sources -ne '*' -and $Sources -ne $rt.Wanted) { $rt.Wanted=$Sources; $rt.NextAt=[datetime]::MinValue }
+    if ($key -eq $rt.Key -and !$rt.Pending -and !$rt.Jobs['policy'] -and (Get-Date) -lt $rt.NextAt) { return }
+    $wanted=if ($rt.Wanted) { $rt.Wanted } elseif ($Existing.Count) { $Existing[0].LocalAddresses } else { '*' }
+    Sync-AppRules $targets $wanted (Get-Fw) $Existing $rt $AppGroup 8
+    $rt.Key=$key
+    $rt.NextAt=(Get-Date).AddSeconds(30)
+    $State.RuleTicks+=$rt.RuleTicks
+    $rt.RuleTicks=0L
+    if ($rt.Changed -or $Existing.Count -ne $rt.Count) { $script:fwSnap=$null }
 }
 
 function Set-AppHoldReason($Guard,[string]$Reason) {

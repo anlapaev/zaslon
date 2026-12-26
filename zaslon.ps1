@@ -2382,7 +2382,7 @@ function Update-LogPage {
         $rows += , @("    $($item.Key)", "$(if ($item.Value.Country) { Get-CountryName $item.Value.Country } else { 'нет ответа' }) · $(Format-Ago $item.Value.At)")
     }
     $rows += @(
-        , @('Строгий режим', $(if ($run.Apps.Error) { $run.Apps.Error } elseif ($run.Apps.Hold) { $run.Apps.Hold } else { "Правил Windows: $($run.Apps.Count)" }))
+        , @('Строгий режим', $(if ($run.Apps.Error) { $run.Apps.Error } elseif ($run.Apps.Hold) { $run.Apps.Hold } else { "Правил Windows: $($run.Apps.Count)$(if ($run.Apps.Runtime.Count) { " · для среды Codex: $($run.Apps.Runtime.Count)" })" }))
         , @('Дочерние процессы', "Всего $($run.Apps.Children) · только наблюдение $($run.Apps.Shared)")
         , @('Только наблюдение', $(if ($run.Apps.SharedNames) { $run.Apps.SharedNames -join ', ' } else { 'Нет общих процессов' }))
         , @('Сокеты вне VPN', $(if ($run.Apps.Alerts.Count) { $run.Apps.Alerts -join ', ' } else { 'Не обнаружены при опросе' }))
