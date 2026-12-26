@@ -120,10 +120,11 @@ function Get-RealNetwork {
         $gateways = @(foreach ($entry in $props.GatewayAddresses) {
             if ($entry.Address.AddressFamily -eq 'InterNetwork' -and $entry.Address.ToString() -ne '0.0.0.0') { $entry.Address.ToString() }
         })
+        $dns = @(foreach ($entry in $props.DnsAddresses) { if ($entry.AddressFamily -eq 'InterNetwork') { $entry.ToString() } })
         $index = try { $props.GetIPv4Properties().Index } catch { -1 }
         [pscustomobject]@{
             Name = $nic.Name; Description = $nic.Description; Type = "$($nic.NetworkInterfaceType)"
-            Up = ($nic.OperationalStatus -eq 'Up'); IPv4 = $v4; IPv6 = $v6; Gateway = $gateways; Index = $index
+            Up = ($nic.OperationalStatus -eq 'Up'); IPv4 = $v4; IPv6 = $v6; Gateway = $gateways; Index = $index; Dns = $dns
         }
     }
     @($list)
@@ -235,9 +236,17 @@ function Find-OutsideRoutes([object[]]$Net) {
         } | Sort-Object -Unique)
 }
 
-# Куда стучаться при проверках: только адреса, которые точно идут через туннель.
+# Публичные DNS-серверы, которые AmneziaVPN назначила туннелю.
+function Get-VpnDns {
+    @($run.Net | Where-Object { $_.Name -eq $Config.VpnAdapter -and $_.Up } | ForEach-Object { $_.Dns } |
+        Where-Object { $_ -and -not (Test-NotServerIp $_) } | Sort-Object -Unique)
+}
+
+# Куда стучаться при проверках: только адреса, которые точно идут через туннель. DNS самого VPN не годится:
+# его порт 53 открывает AmneziaVPN, см. Step-DnsHole.
 function Get-ProbeTargets([int]$Count = 2) {
-    @(@('1.0.0.1', '8.8.4.4', '9.9.9.9', '208.67.222.222') | Where-Object { -not (Test-SpanSet $run.BypassSet $_) } | Select-Object -First $Count)
+    $own = @(Get-VpnDns)
+    @(@('1.0.0.1', '8.8.4.4', '9.9.9.9', '208.67.222.222') | Where-Object { $_ -notin $own -and -not (Test-SpanSet $run.BypassSet $_) } | Select-Object -First $Count)
 }
 
 function Read-ServerFile {
@@ -457,6 +466,7 @@ $run = @{
     Warnings = @(); ProxyOther = @(); ProxyLan = @(); NextProxy = Get-Date; PacUrl = ''; AutoProxyJob = $null; AutoProxies = @(); AutoProxyLan = @(); AutoProxyAt = $null; NextAutoProxy = Get-Date; ClaudeIps = @(); NextClaudeResolve = Get-Date
     CountryOkAt = [datetime]::MinValue; ClaudeClosed = $false; ClaudeAppId = $null; NextClaudeCheck = Get-Date; ClaudeRunning = $true
     Programs = $null; ProgramsAt = [datetime]::MinValue; RunningApps = @(); RunningAt = [datetime]::MinValue
+    LeakDoubt = $false; DnsHoleJob = $null; DnsHoles = @(); NextDnsHole = Get-Date
     InstalledHash = ''; SourceDir = ''; Update = $null; NextUpdateCheck = Get-Date; NextHeartbeat = Get-Date
 }
 $fullEvery = if ($Mock) { 0 } else { 1 }
@@ -863,6 +873,9 @@ function Update-Warnings {
         }
         else { 'Сервер VPN сменился, а в Amnezia включены исключения: отличить сервер не могу, поэтому ничего не открываю. Выключите исключения в Amnezia на минуту, чтобы Заслон запомнил новый сервер.' }
     }
+    if (@($run.DnsHoles).Count) {
+        $list += "AmneziaVPN пропускает DNS-запросы к $($run.DnsHoles -join ', ') мимо туннеля, правила Заслона их не останавливают. Обычные программы это не задевает. Чтобы закрыть обход, замените этот DNS в настройках AmneziaVPN."
+    }
     if ($run.NoProbeTargets) { $list += 'Все адреса для проверки связи попали в исключения Amnezia: проверка связи и утечек через интернет сейчас не работает.' }
     if (@($run.HugeRoutes).Count) { $list += "Amnezia ведет мимо VPN слишком большие диапазоны ($($run.HugeRoutes -join ', ')): они закрыты." }
     if (@($run.ProxyOther).Count) { $list += "В Windows настроен прокси ($($run.ProxyOther -join ', ')). Страну, которую видят сайты, определит он." }
@@ -917,8 +930,47 @@ function Get-ProbeOutcome($Probe) {
     'Silent'
 }
 
+# AmneziaVPN разрешает порт 53 своих DNS-серверов на всех сетевых картах, и это разрешение сильнее запретов
+# брандмауэра Windows. Обычные запросы идут в туннель, но программа, привязанная к адресу Wi-Fi, пройдет мимо.
+# Закрыть это правилом нельзя, поэтому Заслон проверяет и предупреждает. Проба – только TCP-подключение, без запроса.
+function Step-DnsHole([datetime]$Now) {
+    if ($Mock) { return }
+    if ($run.DnsHoleJob) {
+        $probes = @($run.DnsHoleJob.Probes)
+        $open = @($probes | Where-Object { $_.Task -and -not $_.Task.IsCompleted }).Count
+        if ($open -and ($Now - $run.DnsHoleJob.Started).TotalSeconds -lt 4) { return }
+        $holes = @($probes | Where-Object { (Get-ProbeOutcome $_) -eq 'Answered' } | ForEach-Object { $_.Remote } | Sort-Object -Unique)
+        foreach ($probe in $probes) { try { if ($probe.Client) { $probe.Client.Dispose() } } catch { } }
+        $run.DnsHoleJob = $null
+        if ($holes.Count -and ($holes -join ',') -ne (@($run.DnsHoles) -join ',')) {
+            Show-Note 'DNS может пройти мимо VPN' "AmneziaVPN пропускает порт 53 к $($holes -join ', ') в обход туннеля. Замените этот DNS в настройках AmneziaVPN." 'Warning' -Quiet
+        }
+        $run.DnsHoles = $holes
+        return
+    }
+    if (!$facts.VpnUp -or $facts.Paused) { $run.DnsHoles = @(); return }
+    if ($Now -lt $run.NextDnsHole) { return }
+    $run.NextDnsHole = $Now.AddMinutes(5)
+    $servers = @(Get-VpnDns)
+    $probes = @(foreach ($nic in Get-PhysicalNic $run.Net) {
+        if (!@($nic.Gateway).Count) { continue }
+        foreach ($ip in $nic.IPv4 | Where-Object { $_ -notlike '169.254.*' }) { foreach ($server in $servers) { New-LeakProbe 'Tcp' 'DNS VPN' $ip $server 53 } }
+    })
+    if ($probes.Count) { $run.DnsHoleJob = @{ Started = $Now; Probes = $probes } } else { $run.DnsHoles = @() }
+}
+
 function Complete-LeakTest([hashtable]$Verdict) {
     $found = @($Verdict.Found)
+    # Проверка не нашла утечку, но и не подтвердила запрет. Если до этого он был подтвержден, один раз
+    # повторяем сразу: правила сверяются каждый такт, а задержка проверки – еще не утечка.
+    $trusted = $run.LeakProof -in 'Proven', 'Masked' -or ($run.LeakProof -eq 'Unknown' -and $run.LeakStats.ControlOnly)
+    if ($Verdict.Proof -eq 'Unknown' -and !$Verdict.ControlOnly -and $trusted -and !$run.LeakDoubt) {
+        $run.LeakDoubt = $true
+        $run.LeakDue = (Get-Date).AddSeconds(1)
+        Write-ZaslonLog "Проверка утечек | повторяю сразу: $($Verdict.Reason)"
+        return
+    }
+    $run.LeakDoubt = $false
     if ($run.Day) { $run.Day.LeakChecks++; if ($found.Count) { $run.Day.Leaks++ } }
     $first = $found.Count -gt 0 -and $run.LeakFound.Count -eq 0
     $run.LeakFound = $found
@@ -1003,6 +1055,8 @@ function Step-LeakTest {
     if (-not $job -or $Mock) { return }
     $age = ((Get-Date) - $job.Started).TotalSeconds
     $pending = @($job.Probes | Where-Object { $_.Type -eq 'Tcp' -and $_.Task -and -not $_.Task.IsCompleted }).Count
+    # События сброса Windows хранит 30 с. По запоздавшей проверке вывод сделать нельзя, начинаем заново.
+    if ($age -gt 25) { Stop-LeakTest; $run.LeakDue = Get-Date; return }
     if ($age -lt 2.5 -or ($pending -gt 0 -and $age -lt 4)) { return }
     foreach ($probe in $job.Probes) {
         $probe.Outcome = Get-ProbeOutcome $probe
@@ -3271,6 +3325,7 @@ if (!$Mock) {
         }
     }
     Update-AppTargets $guard $Config.CloseApps ([Zaslon.AppReader]::Processes($Config.CloseApps)) (Get-Date)
+    $guard.Async=$true   # запись правил и чтение политики – в фоне, такт окна их не ждет
     Close-AppNetwork 'Проверяю подключение'
 }
 Start-LaunchGuard
@@ -3323,6 +3378,7 @@ function Invoke-Tick {
         if (!$run.LastFp) { $run.LinkVerified=$false }
         else { Close-AppNetwork $(if ($gap) { 'Перерыв в работе или изменение времени' } else { 'Сеть изменилась' }) }
         $run.NextPolicy=$now
+        $run.DnsHoles=@(); $run.NextDnsHole=$now.AddSeconds(5)
         $run.LastFp = $fingerprint
         Stop-CountryCheck
         $run.CountryOkAt = [datetime]::MinValue
@@ -3402,6 +3458,7 @@ function Invoke-Tick {
     if ($now -ge $run.NextHeartbeat) { Write-Heartbeat }
     if ($facts.LockOk -and -not $facts.Paused -and -not $run.LeakJob -and $now -ge $run.LeakDue) { Start-LeakTest }
     Step-LeakTest
+    Step-DnsHole $now
     Update-Programs
     Update-AppProtection
     Update-Tray
@@ -3424,7 +3481,6 @@ $run.SourceDir = if ($UpdateSource) { $UpdateSource }
     else { '' }
 # Без папки разработчика обновления приходят по воздуху; первая проверка – через минуту.
 $run.OtaMode = -not $Mock -and -not $run.SourceDir -and [bool]$Config.UpdateRepo
-$run.Apps.Async = -not $Mock   # медленные вызовы Windows – в фоне, такт окна их не ждет
 $run.NextOta = (Get-Date).AddMinutes(1)
 if ($configMigrated) { Save-Config }
 Read-UpdateResult

@@ -1,4 +1,47 @@
 ﻿# Строгий режим. Ни одного изменения в брандмауэре и ни одного сетевого запроса.
+function Initialize-TestFirewall {
+    if ('ZaslonTest.Firewall' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+namespace ZaslonTest {
+ public class Rule {
+    public string Name,Grouping,ApplicationName,LocalAppPackageId,LocalAddresses,RemoteAddresses,InterfaceTypes,ServiceName,
+        LocalUserOwner,LocalUserAuthorizedList,RemoteUserAuthorizedList,RemoteMachineAuthorizedList;
+    public object Interfaces; public int Action,Direction,Protocol,Profiles,SecureFlags; public bool Enabled;
+ }
+ public class Firewall {
+    readonly object gate=new object();
+    readonly Dictionary<string,Rule> data=new Dictionary<string,Rule>();
+    public List<string> History=new List<string>();
+    public volatile int Delay; public volatile bool PolicyOn=true, Fail;
+    public Firewall Rules { get { return this; } }
+    public int Count { get { lock(gate) return data.Count; } }
+    public Rule[] All() { lock(gate) { var r=new Rule[data.Count]; data.Values.CopyTo(r,0); return r; } }
+    public string[] Policy() {
+        var names=new List<string>();
+        if(PolicyOn) foreach(var r in All()) if(r.Enabled) names.Add(r.Name);
+        return names.ToArray();
+    }
+    public void Add(object com) {
+        if(Fail) throw new InvalidOperationException("test failure");
+        System.Threading.Thread.Sleep(Delay);
+        var rule=new Rule();
+        foreach(var f in typeof(Rule).GetFields()) {
+            object v=com.GetType().InvokeMember(f.Name,BindingFlags.GetProperty,null,com,null);
+            f.SetValue(rule,v);
+        }
+        lock(gate) { data[rule.Name]=rule; History.Add("add"); }
+    }
+    public Rule Item(string name) { lock(gate) return data[name]; }
+    public void Remove(string name) { System.Threading.Thread.Sleep(Delay); lock(gate) { data.Remove(name); History.Add("remove"); } }
+    public void RemoveFirst() { lock(gate) foreach(var k in data.Keys) { data.Remove(k); break; } }
+    public void DisableFirst() { lock(gate) foreach(var r in data.Values) { r.Enabled=false; break; } }
+ }
+}
+'@
+}
 & {
     . (Join-Path $Folder 'zaslon-apps.ps1')
     $now=Get-Date
@@ -224,7 +267,7 @@
     }
     # Локальная коллекция повторяет Add/Item/Remove. Системные правила не открываются.
     $store=[pscustomobject]@{Data=@{}; History=@(); Policy=$true}
-    $store | Add-Member ScriptMethod Add { param($r) if (!$this.History.Count) { Start-Sleep -Milliseconds 65 };$this.History+='add';$this.Data[$r.Name]=$r }
+    $store | Add-Member ScriptMethod Add { param($r) $this.History+='add';$this.Data[$r.Name]=$r }
     $store | Add-Member ScriptMethod Remove { param($n) $this.History+='remove';$this.Data.Remove($n) }
     $store | Add-Member ScriptMethod Item { param($n) $this.Data[$n] }
     $firewall=@{Rules=$store}
@@ -243,11 +286,8 @@
     $store.History=@()
     Test-RuleTransition $source
     Assert-Equal 'verify replacements before removing old' ($store.History -join '/') 'add/add/add/add/remove/remove/remove/remove'
-    Assert-Equal 'timed active writes' ($state.RuleTicks -gt 0) $true
-    $state.RuleTicks=0L
     Test-RuleTransition $source
     Assert-Equal 'no rewrites' $state.Changed 0
-    Assert-Equal 'no credit for unchanged rules' $state.RuleTicks 0
     $bad=@($store.Data.Values)[0]
     $bad.Enabled=$false
     Test-RuleTransition $source
@@ -256,101 +296,138 @@
     Test-RuleTransition $source
     Assert-Equal 'repair removed' $state.Changed 1
     $store.Policy=$false
-    $state.RuleTicks=0L
     Assert-Equal 'ineffective policy fails' (Test-Throws {Test-RuleTransition '*'}) $true
     Assert-Equal 'previous rules still present' $store.Data.Count 8
-    Assert-Equal 'unverified change gets no credit' $state.RuleTicks 0
     $store.Policy=$true
     Test-RuleTransition '*'
     Assert-Equal 'recover' $store.Data.Count 4
     Sync-AppRules @() '*' $firewall @($store.Data.Values) $state
     Assert-Equal 'empty list' $store.Data.Count 0
 
-    # Фоновая сверка политики: такт не ждет, старые правила живут до подтверждения новых.
-    function Wait-AppJob($s,$key) { $limit=(Get-Date).AddSeconds(10); while ($s.Jobs[$key] -and !$s.Jobs[$key].Async.IsCompleted -and (Get-Date) -lt $limit) { Start-Sleep -Milliseconds 50 } }
-    function Set-PolicyAnswer($s,[string[]]$names) { $s.PolicyReader=[scriptblock]::Create('param($g) ' + (($names | ForEach-Object { "'$_'" }) -join ',')) }
-    $bg=New-AppState
-    $bg.Async=$true
-    function Sync-Background($filter) { Sync-AppRules $pair $filter $firewall @($store.Data.Values) $bg }
-    Set-PolicyAnswer $bg @()
-    Sync-Background '*'
-    Assert-Equal 'background: rules added at once' $store.Data.Count 4
-    Assert-Equal 'background: check started, not awaited' ([bool]$bg.Jobs['policy']) $true
-    Wait-AppJob $bg 'policy'
-    Assert-Equal 'background: missing policy fails' (Test-Throws { Sync-Background '*' }) $true
-    Set-PolicyAnswer $bg @($store.Data.Keys)
-    Sync-Background '*'
-    Wait-AppJob $bg 'policy'
-    Sync-Background '*'
-    Assert-Equal 'background: confirmed' $bg.Verified $true
-    Set-PolicyAnswer $bg @()
-    Sync-Background $source
-    Assert-Equal 'background: old rules kept until confirmed' $store.Data.Count 8
-    Wait-AppJob $bg 'policy'
-    Set-PolicyAnswer $bg @($store.Data.Keys)
-    Assert-Equal 'background: unconfirmed new rules fail, old stay' "$(Test-Throws { Sync-Background $source })|$($store.Data.Count)" 'True|8'
-    Sync-Background $source
-    Wait-AppJob $bg 'policy'
-    Sync-Background $source
-    Assert-Equal 'background: old removed after confirmation' $store.Data.Count 4
-    # Среда Codex: сотни файлов. Смена состояния не должна переписывать их правила и останавливать такт.
+    # Работа в фоне. Поддельный брандмауэр – на C#: к нему обращаются из разных потоков.
     & {
-        $store.Data.Clear()
-        [AppDomain]::CurrentDomain.SetData('zaslon-test-rules',$store.Data)
-        $AppPolicyReader={ param($g) @([AppDomain]::CurrentDomain.GetData('zaslon-test-rules').Clone().Keys) }
-        function Get-ZaslonFwRule { @($store.Data.Values) }
-        function Get-Fw { $firewall }
-        $codex='C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1-1-0_26.1.1.0_x64__aaa'
-        $big=New-AppState
-        $big.Async=$true
-        $big.Targets=@('C:\Program Files\WindowsApps\OpenAI.Codex_1.0.0.0_x64__bbb\app\Codex.exe')+@(1..20 | ForEach-Object { "$codex\tool$_.exe" })
-        function Get-RuntimeRule { @($store.Data.Values | Where-Object ApplicationName -like "$codex*") }
-        function Step-Barrier($s,$filter) {
-            $store.History=@()
-            Set-AppBarrier $s $filter
-            foreach ($job in $s.Jobs['policy'],$s.Runtime.Jobs['policy']) { if ($job) { [void]$job.Async.AsyncWaitHandle.WaitOne(10000) } }
-            $store.History.Count
-        }
-        # Повторяет такты, пока есть работа; возвращает наибольшее число записей за такт.
-        function Complete-Barrier($s,$filter) {
-            $most=0
-            foreach ($i in 1..60) {
-                $most=[math]::Max($most,(Step-Barrier $s $filter))
-                if (!$store.History.Count -and !$s.Runtime.Pending -and !$s.Runtime.Jobs['policy']) { break }
-            }
-            $most
-        }
-        $first=Step-Barrier $big '*'
-        Assert-Equal 'runtime: main app first, runtime in portions' "$first|$((Get-RuntimeRule).Count)" '10|8'
-        $most=Complete-Barrier $big '*'
-        Assert-Equal 'runtime: portion limit kept, all files covered' "$($most -le 8)|$((Get-RuntimeRule).Count)" 'True|40'
-        $most=Complete-Barrier $big $source
-        Assert-Equal 'runtime: tunnel address applied in portions' "$($most -le 12)|$(@(Get-RuntimeRule | Where-Object LocalAddresses -eq $source).Count)|$($store.Data.Count)" 'True|40|42'
-        $names=(Get-RuntimeRule | ForEach-Object Name | Sort-Object) -join ','
-        foreach ($filter in '*',$source,'*') { $null=Complete-Barrier $big $filter }
-        Assert-Equal 'runtime: hold and release leave runtime rules alone' ((Get-RuntimeRule | ForEach-Object Name | Sort-Object) -join ',') $names
-        Assert-Equal 'runtime: hold still closes the main app' (@($store.Data.Values | Where-Object { $_.ApplicationName -like '*Codex.exe' -and $_.LocalAddresses -eq '*' }).Count) 2
-        $again=New-AppState
-        $again.Async=$true
-        $again.Targets=$big.Targets
-        $null=Complete-Barrier $again '*'
-        Assert-Equal 'runtime: restart keeps confirmed rules' ((Get-RuntimeRule | ForEach-Object Name | Sort-Object) -join ',') $names
-        $store.Data.Remove((Get-RuntimeRule)[0].Name)
-        $null=Complete-Barrier $again '*'
-        Assert-Equal 'runtime: removed rule restored at once' (Get-RuntimeRule).Count 40
+        Initialize-TestFirewall
+        $fake=[ZaslonTest.Firewall]::new()
+        [AppDomain]::CurrentDomain.SetData('zaslon-test-fw',$fake)
+        $AppPolicyReader={ param($g) [AppDomain]::CurrentDomain.GetData('zaslon-test-fw').Policy() }
+        function New-TestState { $s=New-AppState; $s.Async=$true; $s.OpenFirewall="[AppDomain]::CurrentDomain.GetData('zaslon-test-fw')"; $s }
+        function Get-Fw { throw 'такт не должен обращаться к брандмауэру для записи' }
+        function Get-ZaslonFwRule { @($fake.All()) }
+        function Wait-AppJobs($s) { foreach ($state in $s,$s.Runtime) { if ($state) { foreach ($key in 'write','policy') { if ($state.Jobs[$key]) { [void]$state.Jobs[$key].Async.AsyncWaitHandle.WaitOne(10000) } } } } }
+        function Sync-Background($filter) { Sync-AppRules $pair $filter $null @($fake.All()) $bg }
+        # Такты до полного покоя; ждем фоновую работу после каждого.
+        function Complete-Background($filter) { foreach ($i in 1..12) { Sync-Background $filter; if (!$bg.Jobs.Count -and !$bg.Pending) { return }; Wait-AppJobs $bg } ; throw 'правила не пришли к покою' }
+        function Get-Sources { (@($fake.All()) | Group-Object { if ($_.LocalAddresses -eq '*') { 'все' } else { 'вне туннеля' } } | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.Count)" }) -join ', ' }
+
+        $bg=New-TestState
+        $fake.Delay=60
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+        Sync-Background '*'
+        Assert-Equal 'background: tick does not wait for writes' "$($fake.Count)|$([bool]$bg.Jobs['write'])" '0|True'
+        $fake.Delay=0
+        Complete-Background '*'
+        Assert-Equal 'background: closed and confirmed' "$(Get-Sources)|$($bg.Verified)|$($bg.Count)" 'все 4|True|4'
+        $fake.History.Clear()
+        Complete-Background $source
+        Assert-Equal 'background: opened after confirmation' "$(Get-Sources)|$($fake.History -join '/')" 'вне туннеля 4|add/add/add/add/remove/remove/remove/remove'
+        $open=(@($fake.All()) | ForEach-Object Name | Sort-Object) -join ','
+        $fake.History.Clear()
+        Complete-Background '*'
+        Assert-Equal 'background: closing only adds' "$(Get-Sources)|$($fake.History -join '/')" 'вне туннеля 4, все 4|add/add/add/add'
+        $fake.History.Clear()
+        Complete-Background $source
+        Assert-Equal 'background: opening only removes' "$(Get-Sources)|$($fake.History -join '/')" 'вне туннеля 4|remove/remove/remove/remove'
+        Assert-Equal 'background: open rules never rewritten' ((@($fake.All()) | ForEach-Object Name | Sort-Object) -join ',') $open
+
+        # Решение изменилось посреди записи
+        Complete-Background '*'
+        $fake.Delay=150
+        Sync-Background $source
+        Assert-Equal 'background: opening started' ([bool]$bg.Jobs['write']) $true
+        Sync-Background '*'
+        Assert-Equal 'background: opening interrupted' $bg.Cancel.Stop $true
+        Wait-AppJobs $bg
+        Assert-Equal 'background: interrupted before the end' ($fake.Count -gt 4) $true
+        $fake.Delay=0
+        Complete-Background '*'
+        Assert-Equal 'background: closed again' (Get-Sources) 'вне туннеля 4, все 4'
+
+        # Windows не подтверждает новые правила: программы остаются закрыты
         $other=Get-BlockedSources @('100.77.9.9')
+        $fake.PolicyOn=$false
+        Sync-Background $other
+        Wait-AppJobs $bg
+        Sync-Background $other
+        Wait-AppJobs $bg
+        Assert-Equal 'background: missing policy fails' (Test-Throws { Sync-Background $other }) $true
+        Assert-Equal 'background: full block stays' (@($fake.All() | Where-Object LocalAddresses -eq '*').Count) 4
+        $fake.PolicyOn=$true
+        Complete-Background $other
+        Assert-Equal 'background: recovered with new address' (@($fake.All() | Where-Object LocalAddresses -eq $other).Count) 4
+        Assert-Equal 'background: nothing left over' $fake.Count 4
+
+        $fake.Fail=$true
+        $fake.RemoveFirst()
+        Sync-Background $other
+        Wait-AppJobs $bg
+        Assert-Equal 'background: write error reported' (Test-Throws { Sync-Background $other }) $true
+        $fake.Fail=$false
+        Complete-Background $other
+        Assert-Equal 'background: removed rule restored' $fake.Count 4
+        $fake.DisableFirst()
+        Complete-Background $other
+        Assert-Equal 'background: disabled rule replaced' "$($fake.Count)|$(@($fake.All() | Where-Object { !$_.Enabled }).Count)" '4|0'
+        $pair=@()
+        Complete-Background '*'
+        Assert-Equal 'background: empty list' $fake.Count 0
+
+        # Среда Codex: сотни файлов, правила ставятся порциями и не меняются при закрытии сети.
+        $codex='C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1-1-0_26.1.1.0_x64__aaa'
+        function Get-RuntimeRule { @($fake.All() | Where-Object ApplicationName -like "$codex*") }
+        function Get-RuntimeNames { (Get-RuntimeRule | ForEach-Object Name | Sort-Object) -join ',' }
+        function Complete-Barrier($s,$filter) {
+            foreach ($i in 1..60) {
+                Set-AppBarrier $s $filter
+                if (!$s.Jobs.Count -and !$s.Pending -and !$s.Runtime.Jobs.Count -and !$s.Runtime.Pending) { return }
+                Wait-AppJobs $s
+            }
+            throw 'правила среды не пришли к покою'
+        }
+        $big=New-TestState
+        $big.Runtime=New-TestState
+        $big.Runtime.NextAt=[datetime]::MinValue
+        $big.Targets=@('C:\Program Files\WindowsApps\OpenAI.Codex_1.0.0.0_x64__bbb\app\Codex.exe')+@(1..20 | ForEach-Object { "$codex\tool$_.exe" })
+        Set-AppBarrier $big '*'
+        Wait-AppJobs $big
+        Assert-Equal 'runtime: portion limit' "$((Get-RuntimeRule).Count)|$($fake.Count)" '16|18'
+        Complete-Barrier $big '*'
+        Assert-Equal 'runtime: all files covered' (Get-RuntimeRule).Count 40
+        Complete-Barrier $big $source
+        Assert-Equal 'runtime: tunnel address applied' "$(@(Get-RuntimeRule | Where-Object LocalAddresses -eq $source).Count)|$($fake.Count)" '40|42'
+        $names=Get-RuntimeNames
+        foreach ($filter in '*',$source,'*') { Complete-Barrier $big $filter }
+        Assert-Equal 'runtime: hold and release leave runtime rules alone' (Get-RuntimeNames) $names
+        Assert-Equal 'runtime: hold still closes the main app' (@($fake.All() | Where-Object { $_.ApplicationName -like '*Codex.exe' -and $_.LocalAddresses -eq '*' }).Count) 2
+        $again=New-TestState
+        $again.Runtime=New-TestState
+        $again.Runtime.NextAt=[datetime]::MinValue
+        $again.Targets=$big.Targets
+        Complete-Barrier $again '*'
+        Assert-Equal 'runtime: restart keeps confirmed rules' (Get-RuntimeNames) $names
         $covered=$true
         foreach ($i in 1..60) {
-            $null=Step-Barrier $again $other
+            Set-AppBarrier $again $other
             if (@(Get-RuntimeRule | Group-Object { "$($_.Direction)|$($_.ApplicationName)" }).Count -ne 40) { $covered=$false }
-            if (!$store.History.Count -and !$again.Runtime.Pending -and !$again.Runtime.Jobs['policy']) { break }
+            if (!$again.Jobs.Count -and !$again.Pending -and !$again.Runtime.Jobs.Count -and !$again.Runtime.Pending) { break }
+            Wait-AppJobs $again
         }
         Assert-Equal 'runtime: new tunnel address never leaves a file uncovered' "$covered|$(@(Get-RuntimeRule | Where-Object LocalAddresses -eq $other).Count)|$((Get-RuntimeRule).Count)" 'True|40|40'
         $again.Targets=@()
-        $most=Complete-Barrier $again $other
-        Assert-Equal 'runtime: empty list clears rules in portions' "$($most -le 10)|$($store.Data.Count)" 'True|0'
-        [AppDomain]::CurrentDomain.SetData('zaslon-test-rules',$null)
+        Complete-Barrier $again $other
+        Assert-Equal 'runtime: empty list clears rules' $fake.Count 0
+        [AppDomain]::CurrentDomain.SetData('zaslon-test-fw',$null)
     }
+    function Wait-AppJob($s,$key) { if ($s.Jobs[$key]) { [void]$s.Jobs[$key].Async.AsyncWaitHandle.WaitOne(10000) } }
     $scan=New-AppState
     $scan.Async=$true
     $ProtectedApps='^(explorer)$'; $NeverClose='amnezia'
