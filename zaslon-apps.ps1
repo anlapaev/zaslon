@@ -705,7 +705,7 @@ function Test-UdpDrop($Probe) {
         $endpoint=$Probe.Client.Client.LocalEndPoint
         if (!$endpoint.Port -or !$Probe.Remote -or !$Probe.Port) { return $false }
         $path=[Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
-        $events=(& "$env:windir\System32\netsh.exe" wfp show netevents file=- protocol=17 "appid=$path" "localaddr=$($endpoint.Address)" "localport=$($endpoint.Port)" "remoteaddr=$($Probe.Remote)" "remoteport=$($Probe.Port)" timewindow=6) -join ' '
+        $events=(& "$env:windir\System32\netsh.exe" wfp show netevents file=- protocol=17 "appid=$path" "localaddr=$($endpoint.Address)" "localport=$($endpoint.Port)" "remoteaddr=$($Probe.Remote)" "remoteport=$($Probe.Port)" timewindow=30) -join ' '
         $LASTEXITCODE -eq 0 -and $events -match 'FWPM_NET_EVENT_TYPE_(PUBLIC_)?CLASSIFY_DROP'
     } catch { $false }
 }
